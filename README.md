@@ -177,3 +177,5 @@ python3 -m pytest scripts/test_execute.py
 sh .claude/hooks/tests/guard-bash.test.sh
 sh .claude/hooks/tests/compile-gate.test.sh
 ```
+
+위험 커맨드 차단 hook은 모든 위험 명령을 막지 못한다. 놓치는 꼴과 안전한데 막는 꼴은 사례표 `.claude/hooks/tests/guard-bash.cases.md` 에 있다.
