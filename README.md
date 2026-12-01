@@ -24,7 +24,7 @@ step 세션은 프로젝트 폴더 안의 파일 편집과 `./gradlew`·`./mvnw`
 ## 사전 요구사항
 
 - [Claude Code](https://claude.ai/code) CLI v2.1.259 이상 (`execute.py`가 쓰는 권한 옵션의 최소 버전)
-- Python 3
+- Python 3 (`execute.py` 실행, 위험 커맨드 차단 hook의 판정기 `guard_judge.py`. python3 가 없으면 차단 hook은 정규식 검사만 한다. 정규식에 맞는 명령은 그대로 막고, 정규식이 통과시킨 Bash 호출에는 경고를 낸 뒤 통과시킨다)
 - jq (hook의 입력 읽기·차단 결과 출력용 — 위험 커맨드 차단, 컴파일 검증. 없으면 경고 후 검사 없이 통과)
 - Java + Spring 프로젝트 (Gradle Wrapper 또는 Maven Wrapper 포함)
 
@@ -96,7 +96,7 @@ docs/
 └── STACK_PROFILE.md          # 사내/공용 프레임워크 설정 (선택 — 미사용 시 삭제)
 .claude/
 ├── commands/{bootstrap,harness,review}.md
-└── settings.json             # Stop hook(컴파일 검증, hooks/compile-gate.sh) + 위험 커맨드 차단(hooks/guard-bash.sh)
+└── settings.json             # Stop hook(컴파일 검증, hooks/compile-gate.sh) + 위험 커맨드 차단(hooks/guard-bash.sh + hooks/guard_judge.py)
 scripts/
 ├── execute.py                # step 실행기
 └── test_execute.py           # 실행기 테스트
@@ -178,4 +178,4 @@ sh .claude/hooks/tests/guard-bash.test.sh
 sh .claude/hooks/tests/compile-gate.test.sh
 ```
 
-위험 커맨드 차단 hook은 모든 위험 명령을 막지 못한다. 놓치는 꼴과 안전한데 막는 꼴은 사례표 `.claude/hooks/tests/guard-bash.cases.md` 에 있다.
+위험 커맨드 차단 hook은 정규식을 먼저 대고, 정규식이 통과시킨 명령을 판정기(`guard_judge.py`)로 한 번 더 본다. 모든 위험 명령을 막지 못한다. 놓치는 꼴, 안전한데 막는 꼴, 판정기가 해석하지 못해 경고만 내고 통과시키는 꼴은 사례표 `.claude/hooks/tests/guard-bash.cases.md` 에 있다.

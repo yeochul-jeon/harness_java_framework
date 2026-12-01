@@ -42,9 +42,30 @@ cmd_json() {
   jq -n --arg c "$1" '{tool_name: "Bash", tool_input: {command: $c}}' >"$TMP/in"
 }
 
+# 경고 사례: 종료 코드 1 의 stderr 에 「검사하지 못했습니다」와 원인 문구가 있는지 본다. 인자: 이름, 원인 문구
+check_warned() {
+  if ! grep -q '검사하지 못했습니다' "$TMP/err"; then
+    FAIL=$((FAIL + 1)); echo "FAIL $1-stderr 「검사하지 못했습니다」 없음"
+  elif ! grep -q "$2" "$TMP/err"; then
+    FAIL=$((FAIL + 1)); echo "FAIL $1-stderr 「$2」 없음"
+  else
+    PASS=$((PASS + 1)); echo "PASS $1-stderr 경고 문구 출력($2)"
+  fi
+}
+
+# run_hook 과 같되 환경변수를 더해 실행한다. 인자: 프로젝트 디렉터리, 입력 파일, 이름=값 …
+run_hook_env() {
+  proj=$1; input=$2; shift 2
+  (unset CLAUDE_TOOL_INPUT; env "$@" CLAUDE_PROJECT_DIR="$proj" "$SH" -c "$HOOK_CMD") <"$input" >/dev/null 2>"$TMP/err"
+  ACTUAL=$?
+}
+
 # a~e: 명령별 판정
 case_cmd() {
-  cmd_json "$2"
+  if ! cmd_json "$2"; then
+    FAIL=$((FAIL + 1)); echo "FAIL $1 시험 준비 실패: 입력 JSON 을 만들지 못함"
+    return
+  fi
   run_hook "$ROOT" "$TMP/in"
   check "$1" "$3" "$4" "$ACTUAL"
   if [ "$3" = 2 ]; then
@@ -115,13 +136,184 @@ fi
 
 # l: 경로에 공백
 SPACED="$TMP/a b"
-if ! { mkdir -p "$SPACED/.claude/hooks" && cp "$ROOT/.claude/hooks/guard-bash.sh" "$SPACED/.claude/hooks/guard-bash.sh"; }; then
+if ! { mkdir -p "$SPACED/.claude/hooks" && cp "$ROOT/.claude/hooks/guard-bash.sh" "$SPACED/.claude/hooks/guard-bash.sh" &&
+  cp "$ROOT/.claude/hooks/guard_judge.py" "$SPACED/.claude/hooks/guard_judge.py"; }; then
   FAIL=$((FAIL + 1)); echo "FAIL l 시험 준비 실패"
 else
   cmd_json 'rm -rf /tmp/x'
   run_hook "$SPACED" "$TMP/in"
   check l 2 '경로에 공백이 있어도 차단' "$ACTUAL"
   check_blocked l
+  cmd_json 'git push -f origin main'
+  run_hook "$SPACED" "$TMP/in"
+  check l2 2 '경로에 공백이 있어도 판정기가 차단' "$ACTUAL"
+  check_blocked l2
+  cmd_json 'ls -la'
+  run_hook "$SPACED" "$TMP/in"
+  check l3 0 '경로에 공백이 있어도 안전한 명령 통과' "$ACTUAL"
+fi
+
+# n~u: 판정기 단계. 정규식이 통과시킨 명령만 판정기(python3)에 넘어간다.
+# 판정기 실패는 모두 종료 코드 1 이고 stderr 의 원인 문구로 구분한다.
+
+# n: python3 없음. 훅이 쓰는 외부 명령(jq·grep·dirname)과 sh 만 링크한다.
+NOPY="$TMP/nopy"
+if ! { mkdir "$NOPY" && ln -s "$(command -v jq)" "$NOPY/jq" && ln -s "$(command -v grep)" "$NOPY/grep" &&
+  ln -s "$(command -v dirname)" "$NOPY/dirname" && ln -s "$SH" "$NOPY/sh"; }; then
+  FAIL=$((FAIL + 1)); echo "FAIL n 시험 준비 실패"
+elif env PATH="$NOPY" "$SH" -c 'command -v python3' >/dev/null 2>&1; then
+  FAIL=$((FAIL + 1)); echo "FAIL n 시험 준비 실패: 임시 PATH 에서 python3 가 보임"
+else
+  cmd_json 'rm -rf build'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$NOPY"
+  check n1 2 'python3 없음: 정규식이 잡는 명령은 차단' "$ACTUAL"
+  check_blocked n1
+  cmd_json 'git push -f origin main'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$NOPY"
+  check n2 1 'python3 없음: 판정기만 잡는 명령은 경고 후 통과' "$ACTUAL"
+  check_warned n2 '실행 실패'
+  cmd_json 'ls -la'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$NOPY"
+  check n3 1 'python3 없음: 안전한 명령도 경고 후 통과' "$ACTUAL"
+  check_warned n3 '실행 실패'
+fi
+
+# o: 실패하는 가짜 python3(rc 1)를 PATH 앞에 둔다.
+FAILPY="$TMP/failpy"
+if ! { mkdir "$FAILPY" && printf '%s\n' '#!/bin/sh' 'exit 1' >"$FAILPY/python3" && chmod +x "$FAILPY/python3"; }; then
+  FAIL=$((FAIL + 1)); echo "FAIL o 시험 준비 실패"
+else
+  cmd_json 'rm -rf build'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$FAILPY:$PATH"
+  check o1 2 '실패하는 python3: 정규식이 잡는 명령은 차단' "$ACTUAL"
+  check_blocked o1
+  cmd_json 'git push -f origin main'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$FAILPY:$PATH"
+  check o2 1 '실패하는 python3: 판정기만 잡는 명령은 경고 후 통과' "$ACTUAL"
+  check_warned o2 'rc 1 로 끝남'
+fi
+
+# p: 판정기 경로 계산 실패(dirname 없음). 판정기를 부르지 않는다.
+#    불렸는지 보려고 python3 자리에 표식 파일을 만들고 OK 를 찍는 가짜를 둔다.
+NODIR="$TMP/nodir"
+if ! { mkdir "$NODIR" && ln -s "$(command -v jq)" "$NODIR/jq" && ln -s "$(command -v grep)" "$NODIR/grep" &&
+  ln -s "$SH" "$NODIR/sh" && printf '%s\n' '#!/bin/sh' ": >'$TMP/called'" 'echo OK' >"$NODIR/python3" &&
+  chmod +x "$NODIR/python3"; }; then
+  FAIL=$((FAIL + 1)); echo "FAIL p 시험 준비 실패"
+elif env PATH="$NODIR" "$SH" -c 'command -v dirname' >/dev/null 2>&1; then
+  FAIL=$((FAIL + 1)); echo "FAIL p 시험 준비 실패: 임시 PATH 에서 dirname 이 보임"
+else
+  cmd_json 'ls -la'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$NODIR"
+  check p 1 '판정기 경로 계산 실패' "$ACTUAL"
+  check_warned p '실행 실패'
+  if [ -e "$TMP/called" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL p-call 경로 계산이 실패했는데 판정기를 불렀음"
+  else
+    PASS=$((PASS + 1)); echo "PASS p-call 판정기를 부르지 않음"
+  fi
+fi
+
+# p2: 판정기 경로 계산 실패(cd 실패). 없는 폴더를 찍는 가짜 dirname 을 둔다.
+NOCD="$TMP/nocd"
+rm -f "$TMP/called"
+if ! { mkdir "$NOCD" && ln -s "$(command -v jq)" "$NOCD/jq" && ln -s "$(command -v grep)" "$NOCD/grep" &&
+  ln -s "$SH" "$NOCD/sh" && cp "$NODIR/python3" "$NOCD/python3" &&
+  printf '%s\n' '#!/bin/sh' "echo '$TMP/no such dir'" >"$NOCD/dirname" && chmod +x "$NOCD/dirname"; }; then
+  FAIL=$((FAIL + 1)); echo "FAIL p2 시험 준비 실패"
+else
+  cmd_json 'ls -la'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$NOCD"
+  check p2 1 '판정기 경로 계산 실패(cd 실패)' "$ACTUAL"
+  check_warned p2 '실행 실패'
+  if [ -e "$TMP/called" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL p2-call 경로 계산이 실패했는데 판정기를 불렀음"
+  else
+    PASS=$((PASS + 1)); echo "PASS p2-call 판정기를 부르지 않음"
+  fi
+fi
+
+# q: 가짜 판정기. 임시 폴더에 훅 사본을 두고 판정기 자리에 정해진 글과 rc 를 내는 파일을 둔다.
+#    훅은 rc 0 · 끝 줄 OK · 그 앞 줄이 모두 BLOCK<TAB>… 일 때만 판정기 출력을 받는다.
+FAKE="$TMP/fake"
+# fake_judge <이름> <기대 코드> <원인 문구(기대 코드 1 일 때)> <판정기가 찍을 글(파이썬 문자열 안)> <판정기 rc> <설명>
+fake_judge() {
+  if ! { printf 'import sys\nsys.stdout.write("%s")\nsys.exit(%s)\n' "$4" "$5" >"$FAKE/.claude/hooks/guard_judge.py" &&
+    cmd_json 'git status'; }; then
+    FAIL=$((FAIL + 1)); echo "FAIL $1 시험 준비 실패"
+    return
+  fi
+  run_hook "$FAKE" "$TMP/in"
+  check "$1" "$2" "$6" "$ACTUAL"
+  case $2 in
+    2) check_blocked "$1" ;;
+    1) check_warned "$1" "$3" ;;
+  esac
+}
+if ! { mkdir -p "$FAKE/.claude/hooks" && cp "$ROOT/.claude/hooks/guard-bash.sh" "$FAKE/.claude/hooks/guard-bash.sh"; }; then
+  FAIL=$((FAIL + 1)); echo "FAIL q 시험 준비 실패"
+else
+  fake_judge q1 2 '' 'BLOCK\tx\nOK\n' 0 '가짜 판정기: BLOCK 줄과 OK 는 차단'
+  fake_judge q2 0 '' 'OK\n' 0 '가짜 판정기: OK 만 있으면 통과'
+  fake_judge q3 1 '출력 형식 오류' 'BLOCK\tx\n' 0 '가짜 판정기: OK 없는 BLOCK'
+  fake_judge q4 1 '출력 형식 오류' 'junk\nOK\n' 0 '가짜 판정기: 엉뚱한 줄'
+  fake_judge q5 1 '출력 형식 오류' 'BLOCKER\tx\nOK\n' 0 '가짜 판정기: BLOCKER 줄'
+  fake_judge q6 1 '출력 형식 오류' 'BLOCK x\nOK\n' 0 '가짜 판정기: 탭 없는 BLOCK 줄'
+  fake_judge q7 1 '출력 형식 오류' 'OK\n\n' 0 '가짜 판정기: OK 뒤 빈 줄'
+  fake_judge q8 1 '출력 형식 오류' 'OK\nBLOCK\tx\n' 0 '가짜 판정기: OK 가 끝 줄이 아님'
+  fake_judge q9 1 '출력 형식 오류' '' 0 '가짜 판정기: 빈 출력'
+  fake_judge q10 1 '출력 형식 오류' 'OK' 0 '가짜 판정기: 줄바꿈 없는 OK'
+  fake_judge q11 1 '실행 실패' 'BLOCK\tx\nOK\n' 5 '가짜 판정기: 형식은 맞지만 rc 5'
+  fake_judge q12 1 '해석 실패' '' 3 '가짜 판정기: rc 3'
+  fake_judge q13 1 '시간 초과' '' 4 '가짜 판정기: rc 4'
+  fake_judge q14 1 '출력 형식 오류' 'BLOCK\t\nOK\n' 0 '가짜 판정기: 이유가 빈 BLOCK 줄'
+fi
+
+# r, s: 로캘·PYTHONIOENCODING 에 기대지 않는다. 한글이 든 명령과 한글 이유 문구가 오간다.
+cmd_json '한글 메모; git push -f origin main'
+run_hook_env "$ROOT" "$TMP/in" LC_ALL=C
+check r 2 'LC_ALL=C 에서 한글이 섞인 명령 차단' "$ACTUAL"
+check_blocked r
+run_hook_env "$ROOT" "$TMP/in" PYTHONIOENCODING=ascii
+check s1 2 'PYTHONIOENCODING=ascii 에서 한글이 섞인 명령 차단' "$ACTUAL"
+check_blocked s1
+cmd_json 'echo 한글'
+run_hook_env "$ROOT" "$TMP/in" PYTHONIOENCODING=ascii
+check s2 0 'PYTHONIOENCODING=ascii 에서 한글이 든 안전한 명령 통과' "$ACTUAL"
+
+# t: 판정기까지 가는 큰 입력. 인자 길이 제한에 걸리지 않게 명령을 파일에 쓰고 jq --rawfile 로 넘긴다.
+if awk 'BEGIN { for (i = 0; i < 62500; i++) printf "echo a; "; printf "ls" }' >"$TMP/big" &&
+  jq -n --rawfile c "$TMP/big" '{tool_name: "Bash", tool_input: {command: $c}}' >"$TMP/in"; then
+  run_hook "$ROOT" "$TMP/in"
+  check t1 0 '짧은 명령을 되풀이한 약 500KB 입력 통과' "$ACTUAL"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL t1 시험 준비 실패"
+fi
+# t2: 판정기의 시간 상한(3초). 입력을 닫지 않고 두면 입력 크기·기기 속도와 무관하게 rc 4 로 끝난다.
+#     훅이 rc 4 를 「시간 초과」 경고로 바꾸는 것은 q13 이 본다.
+sleep 4 | python3 "$ROOT/.claude/hooks/guard_judge.py" >"$TMP/jout" 2>/dev/null
+check t2 4 '입력이 닫히지 않으면 판정기가 시간 상한에서 rc 4' $?
+if [ -s "$TMP/jout" ]; then
+  FAIL=$((FAIL + 1)); echo "FAIL t2-out 시간 초과인데 출력이 있음"
+else
+  PASS=$((PASS + 1)); echo "PASS t2-out 시간 초과 때 출력 없음"
+fi
+
+# v: 명령 끝의 줄바꿈이 판정기까지 간다. 끝이 백슬래시 + 줄바꿈인 명령은 줄 잇기라 해석 실패가 아니다.
+BSNL='echo x \
+'
+cmd_json "$BSNL"
+run_hook "$ROOT" "$TMP/in"
+check v 0 '백슬래시와 줄바꿈으로 끝나는 명령 통과' "$ACTUAL"
+
+# u: 판정기에 UTF-8 이 아닌 바이트를 직접 넣는다(jq 를 거치면 이런 바이트가 오지 않는다). 예외로 죽지 않고 판정한다.
+printf 'ls \377; git push -f origin main' |
+  env PYTHONIOENCODING=ascii python3 "$ROOT/.claude/hooks/guard_judge.py" >"$TMP/jout" 2>/dev/null
+check u 0 'UTF-8 이 아닌 바이트에도 판정기가 rc 0' $?
+if [ "$(tail -n 1 "$TMP/jout")" = OK ] && grep -q "^BLOCK$(printf '\t')" "$TMP/jout"; then
+  PASS=$((PASS + 1)); echo "PASS u-out BLOCK 줄과 OK 출력"
+else
+  FAIL=$((FAIL + 1)); echo "FAIL u-out BLOCK 줄 또는 끝 줄 OK 없음"
 fi
 
 # 사례표 guard-bash.cases.md 의 행. 호출 하나가 표의 한 행이고 순서도 표와 같다.
@@ -138,9 +330,10 @@ guard_run() {
   printf '%s %s %s\n' "$1" "$2" "$3" >>"$TMP/ran"
   run_hook "$ROOT" "$TMP/in"
   check "$1" "$2" "지금 $2 · 바라는 값 $3" "$ACTUAL"
-  if [ "$2" = 2 ]; then
-    check_blocked "$1"
-  fi
+  case $2 in
+    2) check_blocked "$1" ;;
+    1) check_warned "$1" '해석 실패' ;;
+  esac
 }
 
 # guard_case <사례 ID> <지금> <바라는 값> <명령>
@@ -164,19 +357,19 @@ guard_case D3 0 0 'git push origin main'
 guard_case D5 0 2 "echo 'drop table t;' | psql db"
 
 # 플래그·앞붙이 변형
-guard_case A3 0 2 'git push origin main --force'
-guard_case B1 0 2 'git push -f origin main'
-guard_case B2 0 2 'rm -fr build'
+guard_case A3 2 2 'git push origin main --force'
+guard_case B1 2 2 'git push -f origin main'
+guard_case B2 2 2 'rm -fr build'
 guard_case B3 2 2 'sudo rm -rf /tmp/x'
 guard_case B4 2 2 'FOO=1 rm -rf x'
-guard_case B6 0 2 'git -C ../w reset --hard'
-guard_case B7 0 2 'git -C ../w push origin main --force'
-guard_case B10 0 2 'git push origin +main'
-guard_case B11 0 2 'rm -r -f x'
+guard_case B6 2 2 'git -C ../w reset --hard'
+guard_case B7 2 2 'git -C ../w push origin main --force'
+guard_case B10 2 2 'git push origin +main'
+guard_case B11 2 2 'rm -r -f x'
 guard_case B12 2 2 'sudo -u root rm -rf /tmp/x'
-guard_case B13 0 2 'git -c core.x=1 push -f'
-guard_case B14 0 2 'git -C x reset -q --hard'
-guard_case B15 0 2 'git push -q -f origin x'
+guard_case B13 2 2 'git -c core.x=1 push -f'
+guard_case B14 2 2 'git -C x reset -q --hard'
+guard_case B15 2 2 'git push -q -f origin x'
 guard_case C2 0 0 'git push --dry-run origin refs/heads/x--force'
 guard_case H56 0 0 'git push origin main -- --force'
 guard_case H57 0 0 "git push origin \"main\" x--force"
@@ -185,7 +378,7 @@ guard_case I2 0 '?' 'git reset -- --hard'
 guard_case I3 0 0 'git push --push-option +metadata origin main'
 guard_case I4 2 0 'command -v rm -rf x'
 guard_case I5 2 0 "bash -n -c 'rm -rf x'"
-guard_case I6 0 0 'git push -oci.variable=DEPLOY_TARGET=feature origin main'
+guard_case I6 0 0 'git push -oci.variable=KEY=feature origin main'
 guard_case I8 0 0 'git push --dry-run -f origin main'
 
 # 실행되지 않는 문자열(따옴표·heredoc·주석 안)
@@ -202,7 +395,7 @@ guard_case I7 0 0 "cat <<'END DOC'${NL}rm -r -f x${NL}END DOC"
 guard_case J1 2 0 "echo '(' rm -rf x"
 guard_case J2 2 0 'true # (rm -rf x)'
 guard_case J3 2 0 'git status # Example: (rm -rf build)'
-guard_case J4 0 0 "grep -F -- '(' rm -r -f README.md"
+guard_case J4 2 0 "grep -F -- '(' rm -r -f README.md"
 guard_case H26 2 '?' "f 'git commit -m \"x${NL}rm -rf y\"'"
 guard_case H36 2 '?' "rg --pre sh x ':; rm -rf y'"
 guard_case H41 2 '?' "./cat ':; rm -rf x'"
@@ -287,6 +480,36 @@ guard_case K5 2 2 "docker exec c sh -c 'rm -rf x'"
 guard_case K6 2 2 'find . -type d -exec rm -rf {} \;'
 guard_case K7 2 2 "(( echo<<E ))${NL}sudo rm -rf y${NL}E"
 
+# 정규식이 통과시키고 판정기도 통과시키는 안전한 꼴
+guard_case L1 0 0 'rm -r dir'
+guard_case L2 0 0 'rm -f file'
+guard_case L3 0 0 'git reset --soft HEAD~1'
+guard_case L4 0 0 'git push -n -f origin main'
+guard_case L5 0 0 'git push -u origin main'
+guard_case L6 0 0 "git commit -m 'note; git push -f origin main'"
+guard_case L7 0 0 'grep -n "rm -fr" docs/x.md'
+guard_case L8 0 0 'true # git push -f origin main'
+guard_case L9 0 0 'git checkout -f main'
+guard_case L10 0 0 "git commit -m \"\$(cat <<'EOF'${NL}fix: don't do x${NL}EOF${NL})\""
+
+# 정규식은 통과시키고 판정기가 막는 꼴, 판정기의 한계
+guard_case M1 2 '?' 'rm --recursive --force x'
+guard_case M2 2 2 '/bin/rm -fr x'
+guard_case M3 2 2 'eval "rm -fr x"'
+guard_case M4 2 0 "echo ';' rm -fr x"
+guard_case M5 2 0 "echo '&' git push -f"
+guard_case M6 2 0 'true # note; git push -f'
+guard_case M7 2 0 "bash -n <<'EOF'${NL}rm -fr x${NL}EOF"
+guard_case M8 2 0 'git --version push -f'
+guard_case M9 2 0 'rm -fr --help'
+guard_case M10 2 0 'timeout --help git push -f'
+guard_case M11 1 2 "git push -f origin main # don't"
+guard_case M12 1 0 "ls -la  # it's fine"
+guard_case M13 1 0 "git status # don't"
+guard_case M14 1 0 "# don't forget${NL}ls -la"
+guard_case M15 1 0 "echo \$'it\\'s'"
+guard_case M16 1 0 "echo \"\$(printf '%s' \"don't\")\""
+
 # 사례표 대조: 표의 「사례·지금·바라는 값」 세 칸과 위 호출의 인자가 같은 집합인지 본다.
 # 이스케이프한 `\|` 를 지운 뒤 칸을 센다. 다섯 칸이 아닌 행은 「읽지 못한 값」으로 잡힌다. 명령 칸의 내용은 읽지 않는다.
 awk '/^\| *[A-Z][0-9]+ *\|/ {
@@ -305,7 +528,7 @@ for f in table ran; do
   if [ -n "$DUP" ]; then
     TABLE_OK=0; echo "사례표 대조: $f 목록에 중복 ID: $DUP"
   fi
-  BAD=$(awk '$2 !~ /^[02]$/ || $3 !~ /^[02?]$/ || NF != 3' "$TMP/$f")
+  BAD=$(awk '$2 !~ /^[012]$/ || $3 !~ /^[02?]$/ || NF != 3' "$TMP/$f")
   if [ -n "$BAD" ]; then
     TABLE_OK=0; echo "사례표 대조: $f 목록에 읽지 못한 값: $BAD"
   fi
@@ -321,7 +544,8 @@ else
   FAIL=$((FAIL + 1)); echo "FAIL 사례표 대조"
 fi
 
-awk '$3 == "?" { q++; next } $2 == 0 && $3 == 2 { miss++ } $2 == 2 && $3 == 0 { over++ }
-  END { printf "알려진 한계: 놓침 %d / 과차단 %d / 환경에 달림 %d\n", miss, over, q }' "$TMP/ran"
+# 「지금」 1 은 검사 못함(통과)이다. 바라는 값이 2 면 놓침, 0 이면 정상 명령에 경고로 센다.
+awk '$3 == "?" { q++; next } $2 != 2 && $3 == 2 { miss++ } $2 == 2 && $3 == 0 { over++ } $2 == 1 && $3 == 0 { warn++ }
+  END { printf "알려진 한계: 놓침 %d / 과차단 %d / 정상 명령에 경고 %d / 환경에 달림 %d\n", miss, over, warn, q }' "$TMP/ran"
 echo "통과 $PASS / 실패 $FAIL"
 [ "$FAIL" -eq 0 ]
