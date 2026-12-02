@@ -272,6 +272,27 @@ class TestBuildPreamble:
         result = executor._build_preamble("", "")
         assert "/phases/ABC-1234/index.json" in result
 
+    def test_names_step_template_fields(self, executor):
+        # 양식의 칸 제목과 글자가 같아야 세션이 그 칸을 찾는다.
+        result = executor._build_preamble("", "")
+        assert "멈출 조건" in result
+        assert "보여야 하는 것" in result
+
+    def test_template_fields_are_conditional(self, executor):
+        # 옛 양식 step(칸 없음)도 그대로 돌아야 한다 — 칸을 강제하지 않는다.
+        lines = executor._build_preamble("", "").splitlines()
+        for word in ("멈출 조건", "보여야 하는 것"):
+            line = next(l for l in lines if word in l)
+            assert "있으면" in line or "있고" in line, line
+
+    def test_blocked_judged_before_completed(self, executor):
+        result = executor._build_preamble("", "")
+        assert result.index('→ "blocked"') < result.index('→ "completed"')
+
+    def test_keeps_user_intervention_condition(self, executor):
+        result = executor._build_preamble("", "")
+        assert "사용자 개입" in result
+
 
 # ---------------------------------------------------------------------------
 # _update_top_index
@@ -1986,7 +2007,9 @@ class TestSessionPermissions:
     def test_rule_against_workarounds_in_prompt(self, executor):
         pre = executor._build_preamble("G", "")
         assert "우회하지 마라" in pre
-        assert "blocked_reason" in pre.split("우회하지 마라")[1]
+        rule7 = pre.split("우회하지 마라")[1]
+        assert "5번에 따라 중단" in rule7
+        assert "blocked_reason" in rule7
 
 
 class TestPermissionDenialsRecorded:

@@ -508,13 +508,15 @@ class StepExecutor:
             f"2. 이 step에 명시된 작업만 수행하라. 추가 기능이나 파일을 만들지 마라.\n"
             f"3. 기존 테스트를 깨뜨리지 마라.\n"
             f"4. AC(Acceptance Criteria) 검증을 직접 실행하라.\n"
-            f"5. /phases/{self._phase_dir_name}/index.json의 해당 step status를 업데이트하라:\n"
-            f"   - AC 통과 → \"completed\" + \"summary\" 필드에 이 step의 산출물을 한 줄로 요약\n"
+            f"5. /phases/{self._phase_dir_name}/index.json의 해당 step status를 업데이트하라. 위에서부터 차례로 판정한다:\n"
+            f"   - step 파일에 「멈출 조건」이 있고 그중 하나에 해당하거나, 사용자 개입이 필요한 경우 (API 키, 인증, 수동 설정 등) "
+            f"→ \"blocked\" + \"blocked_reason\"(해당 조건과 실제로 본 것) 기록 후 즉시 중단. AC가 통과해도 \"completed\"를 적지 않는다\n"
+            f"   - AC 통과 → \"completed\" + \"summary\"(산출물과 확인한 결과를 한 줄로). "
+            f"step의 Acceptance Criteria에 「보여야 하는 것」이 있으면 그것을 직접 확인한 뒤에만 \"completed\"를 적는다\n"
             f"   - {self.MAX_RETRIES}회 수정 시도 후에도 실패 → \"error\" + \"error_message\" 기록\n"
-            f"   - 사용자 개입이 필요한 경우 (API 키, 인증, 수동 설정 등) → \"blocked\" + \"blocked_reason\" 기록 후 즉시 중단\n"
             f"6. 커밋하지 마라. 실행기가 AC 빌드를 다시 돌려 통과하면 커밋한다.\n"
-            f"7. 권한이 거부된 명령을 다른 방법으로 우회하지 마라. 거부 때문에 진행할 수 없으면 \"blocked\" + "
-            f"\"blocked_reason\" 에 거부된 명령을 적어라.\n\n---\n\n"
+            f"7. 권한이 거부된 명령을 다른 방법으로 우회하지 마라. 그 거부 때문에 필수 작업이나 검증을 진행할 수 없으면 "
+            f"5번에 따라 중단하고 \"blocked_reason\" 에 거부된 명령을 적어라.\n\n---\n\n"
         )
 
     # --- Claude 호출 ---
