@@ -915,7 +915,9 @@ class StepExecutor:
     def _execute_single_step(self, step: dict, guardrails: str) -> bool:
         """단일 step 실행 (재시도 포함). 완료되면 True, 실패/차단이면 False."""
         step_num, step_name = step["step"], step["name"]
-        done = sum(1 for s in self._read_json(self._index_file)["steps"] if s["status"] == "completed")
+        # 분모도 분자와 같은 index 에서 센다 — self._total 은 브랜치 전환 전에 읽은 값이다.
+        steps_now = self._read_json(self._index_file)["steps"]
+        done, total = sum(1 for s in steps_now if s["status"] == "completed"), len(steps_now)
         prev_error = None
         # 판정 기준 경고는 step 시작 HEAD 대비 누적 변경으로 본다.
         step_base = self._git_state()[0]
@@ -936,7 +938,7 @@ class StepExecutor:
             step_context = self._build_step_context(index)
             preamble = self._build_preamble(guardrails, step_context, prev_error)
 
-            tag = f"Step {step_num}/{self._total - 1} ({done} done): {step_name}"
+            tag = f"Step {step_num} ({done}/{total} done): {step_name}"
             if attempt > 1:
                 tag += f" [retry {attempt}/{self.MAX_RETRIES}]"
 

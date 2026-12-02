@@ -3,6 +3,7 @@ execute.py 리팩터링 안전망 테스트.
 리팩터링 전후 동작이 동일한지 검증한다.
 """
 
+import contextlib
 import json
 import os
 import subprocess
@@ -562,6 +563,44 @@ class TestProgressIndicator:
         assert len(starts) == 2
         assert starts[0].endswith(": ui")
         assert starts[1].endswith(": ui [retry 2/3]")
+
+    @staticmethod
+    def _start_labels(executor, monkeypatch):
+        """시작 줄 표기만 모은다 — 세션을 띄우기 전에 멈춘다."""
+        labels = []
+
+        @contextlib.contextmanager
+        def fake(label):
+            labels.append(label)
+            raise KeyboardInterrupt  # 표기를 받은 뒤 멈춘다
+            yield
+
+        monkeypatch.setattr(ex, "progress_indicator", fake)
+        return labels
+
+    def test_start_label_counts_done_of_total(self, executor, monkeypatch):
+        labels = self._start_labels(executor, monkeypatch)
+        with pytest.raises(KeyboardInterrupt):
+            executor._execute_single_step({"step": 2, "name": "ui"}, "")
+        assert labels == ["Step 2 (2/3 done): ui"]
+
+    def test_start_label_single_step_phase(self, executor, monkeypatch):
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"] = [{"step": 0, "name": "first", "status": "pending"}]
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        (executor._phase_dir / "step0.md").write_text("# Step 0\n")  # executor._total 은 3 그대로 둔다
+        labels = self._start_labels(executor, monkeypatch)
+        with pytest.raises(KeyboardInterrupt):
+            executor._execute_single_step({"step": 0, "name": "first"}, "")
+        assert labels == ["Step 0 (0/1 done): first"]
+
+    def test_start_label_total_from_index_not_cached_total(self, executor, monkeypatch):
+        # 브랜치 전환 전 index 는 step 1개였고 전환 뒤 index 는 3개 중 2개 완료인 경우 — 분모도 지금 index 에서 센다.
+        executor._total = 1
+        labels = self._start_labels(executor, monkeypatch)
+        with pytest.raises(KeyboardInterrupt):
+            executor._execute_single_step({"step": 2, "name": "ui"}, "")
+        assert labels == ["Step 2 (2/3 done): ui"]
 
 
 class TestStepElapsedShown:
