@@ -2591,3 +2591,79 @@ class TestScopeCheckDoesNotChangeVerdict:
         assert s["criteria_warnings"] == [f"테스트 파일 삭제: {TEST_SRC}"]
         assert s["permission_denials"] == ["Bash: git push"]
         assert boom.called
+
+
+# ---------------------------------------------------------------------------
+# 머리말: 인계에 「막다른 길」·「미확인」 적기
+# ---------------------------------------------------------------------------
+
+class TestPreambleDeadEnds:
+    """세션 인계(summary·blocked_reason·error_message)에 해 본 방법·안 된 이유와 확인하지 못한 것을 적게 한다.
+    낱말이 아니라 적용 조건·기록 필드·구분 지시가 이어진 구절을 본다."""
+
+    UNVERIFIED = "아직 확인하지 못한 것이나 실행하지 못한 검증이 있으면 실제로 본 것과 구분해 `미확인: …` 으로"
+    TRIED = "해 본 방법이 있으면 그 방법과 안 된 이유."
+
+    @staticmethod
+    def _line(pre, marker):
+        return next(l for l in pre.splitlines() if marker in l)
+
+    def test_completed_line_rules(self, executor):
+        line = self._line(executor._build_preamble("", ""), '→ "completed"')
+        dead = "해 봤는데 안 된 방법 중 다음 step이 알아야 하는 것이 있으면 `막다른 길: 방법 — 안 된 이유` 로 적는다."
+        unv = "완료 기준 밖에서 확인하지 못한 것이 있으면 summary 맨 끝에 `미확인: …` 으로 적는다"
+        assert dead in line and unv in line
+        assert line.index(dead) < line.index(unv)
+        assert "(둘 다 적으면 `막다른 길: …` 다음에 `미확인: …`)" in line
+        assert "확인하지 않은 것을 확인한 것처럼 적지 않는다." in line
+        assert "해당하는 것이 없으면 적지 않는다(`미확인: 없음` 을 채우지 않는다)" in line
+
+    def test_unverified_does_not_replace_acceptance(self, executor):
+        line = self._line(executor._build_preamble("", ""), '→ "completed"')
+        assert ("AC를 확인하지 못했거나, 「보여야 하는 것」이 있는데 그것을 확인하지 못했으면 "
+                "\"completed\"가 아니다 — `미확인` 으로 대신하지 않는다.") in line
+        assert "「보여야 하는 것」이 있으면 그것을 직접 확인한 뒤에만" in line  # 옛 양식 조건은 그대로
+
+    def test_summary_stays_one_line(self, executor):
+        line = self._line(executor._build_preamble("", ""), '→ "completed"')
+        assert '"summary"(산출물과 확인한 결과를 줄바꿈 없이 한 줄로, 다음 step이 알아야 하는 것만)' in line
+
+    def test_blocked_line_rules(self, executor):
+        line = self._line(executor._build_preamble("", ""), '→ "blocked"')
+        assert f'"blocked_reason"(해당 조건과 실제로 본 것. {self.TRIED} {self.UNVERIFIED}) 기록 후 즉시 중단' in line
+
+    def test_error_line_rules(self, executor):
+        line = self._line(executor._build_preamble("", ""), '→ "error"')
+        assert f'"error_message"(마지막 에러. {self.TRIED} {self.UNVERIFIED}) 기록' in line
+
+    def test_verdict_order_kept(self, executor):
+        pre = executor._build_preamble("", "")
+        assert pre.index('→ "blocked"') < pre.index('→ "completed"') < pre.index('→ "error"')
+
+    def test_retry_section_carries_dead_ends(self, executor):
+        pre = executor._build_preamble("", "", prev_error="타입 에러 발생")
+        section = pre[pre.index("이전 시도 실패"):pre.index("## 작업 규칙")]
+        assert "타입 에러 발생" in section
+        assert "위에 적힌 막다른 길(해 본 방법과 안 된 이유)을 되풀이하지 마라." in section
+        assert "판정은 아래 작업 규칙 5번 순서 그대로다." in section
+        assert ('이번 시도를 "blocked"로 끝내면 "blocked_reason"에, "error"로 끝내면 "error_message"에 '
+                "앞 시도의 막다른 길 중 아직 유효한 것을 짧게 이어 적어라.") in section
+        assert "실행기는 직전 실패 한 건만 다음 시도에 넘긴다." in section
+
+    def test_retry_line_absent_without_prev_error(self, executor):
+        pre = executor._build_preamble("", "")
+        assert "되풀이하지 마라" not in pre and "직전 실패 한 건만" not in pre
+
+    def test_only_item_5_changes_without_prev_error(self, executor):
+        pre = executor._build_preamble("G", "CTX\n\n")
+        assert pre.startswith(
+            "당신은 TestProject 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\nG\n\n---\n\nCTX\n\n## 작업 규칙\n\n"
+            "1. 이전 step에서 작성된 코드를 확인하고 일관성을 유지하라.\n"
+            "2. 이 step에 명시된 작업만 수행하라. 추가 기능이나 파일을 만들지 마라.\n"
+            "3. 기존 테스트를 깨뜨리지 마라.\n"
+            "4. AC(Acceptance Criteria) 검증을 직접 실행하라.\n"
+            "5. /phases/ABC-1234/index.json의 해당 step status를 업데이트하라. 위에서부터 차례로 판정한다:\n")
+        assert pre.endswith(
+            "\n6. 커밋하지 마라. 실행기가 AC 빌드를 다시 돌려 통과하면 커밋한다.\n"
+            "7. 권한이 거부된 명령을 다른 방법으로 우회하지 마라. 그 거부 때문에 필수 작업이나 검증을 진행할 수 없으면 "
+            "5번에 따라 중단하고 \"blocked_reason\" 에 거부된 명령을 적어라.\n\n---\n\n")
