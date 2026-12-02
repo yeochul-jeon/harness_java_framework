@@ -149,7 +149,9 @@ Claude가 응답을 끝낼 때마다 프로젝트 루트에서 컴파일 커맨�
 - 컴파일이 원래 깨져 있는 저장소에서는 응답마다 컴파일 1회와 추가 응답 1회가 더 든다.
   먼저 컴파일을 고치거나, 고칠 때까지 `.claude/settings.json`의 Stop 항목을 빼 둔다.
 - 컴파일이 600초를 넘거나 jq가 없으면 검사 없이 통과한다.
-- `gradlew`·`mvnw`가 없으면 검사하지 않는다.
+- 돌리는 커맨드는 고정이다. `gradlew`가 있으면 `sh ./gradlew -q compileJava compileTestJava`, 없고 `mvnw`가 있으면 `sh ./mvnw -q test-compile`.
+  `CLAUDE.md` `## 명령어`의 컴파일 줄을 바꿔도 이 hook에는 반영되지 않는다.
+- `gradlew`·`mvnw`가 없으면 검사하지 않는다. 다른 빌드 도구를 쓰는 프로젝트는 `.claude/hooks/compile-gate.sh`의 컴파일 줄을 직접 고쳐야 한다.
 - 항상 프로젝트 루트에서 컴파일한다. 세션 중 worktree로 옮겨도 세션을 시작한 프로젝트 루트를 컴파일한다.
 - `execute.py`가 띄우는 step 세션에서도 돈다.
 
