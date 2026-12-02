@@ -578,6 +578,7 @@ guard_case M45 2 2 '(( v = ##a )); git push -f'
 guard_case M46 2 0 "sh <<'EOF'${NL}cat <<'X'${NL}# a; git push -f${NL}X${NL}EOF"
 guard_case M47 2 2 "sh <<'EOF'${NL}cat <<'X'${NL}# don't${NL}X${NL}git push -f${NL}EOF"
 guard_case M48 2 '?' 'ls *(#qN); git push -f'
+guard_case M49 0 2 "(( v = ##a )); git push -f origin main${NL}# don't"
 
 # 사례표 대조: 표의 「사례·지금·바라는 값」 세 칸과 위 호출의 인자가 같은 집합인지 본다.
 # 이스케이프한 `\|` 를 지운 뒤 칸을 센다. 다섯 칸이 아닌 행은 「읽지 못한 값」으로 잡힌다. 명령 칸의 내용은 읽지 않는다.
