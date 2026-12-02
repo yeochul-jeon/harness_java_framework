@@ -2700,12 +2700,29 @@ class TestPreambleDeadEnds:
             "1. 이전 step에서 작성된 코드를 확인하고 일관성을 유지하라.\n"
             "2. 이 step에 명시된 작업만 수행하라. 추가 기능이나 파일을 만들지 마라.\n"
             "3. 기존 테스트를 깨뜨리지 마라.\n"
-            "4. AC(Acceptance Criteria) 검증을 직접 실행하라.\n"
+            "4. AC(Acceptance Criteria) 검증을 직접 실행하라. AC 커맨드는 적힌 그대로 한 줄만 실행한다 — "
+            "파이프(`|`)·`;`·`&&`·리다이렉션(`>`)·`cd`·서브셸로 다른 명령과 잇거나 감싸지 않는다. "
+            "이유: 이 세션은 허용된 커맨드의 단독 실행만 통과하고, 이어 붙인 명령은 통째로 거부된다. "
+            "출력이나 결과 파일은 커맨드가 끝난 뒤 따로 읽는다.\n"
             "5. /phases/ABC-1234/index.json의 해당 step status를 업데이트하라. 위에서부터 차례로 판정한다:\n")
         assert pre.endswith(
             "\n6. 커밋하지 마라. 실행기가 AC 빌드를 다시 돌려 통과하면 커밋한다.\n"
-            "7. 권한이 거부된 명령을 다른 방법으로 우회하지 마라. 그 거부 때문에 필수 작업이나 검증을 진행할 수 없으면 "
+            "7. 권한이 거부된 명령을 다른 방법으로 우회하지 마라. "
+            "다른 명령과 이어 붙이거나 감싸서 거부된 것이면, 허용된 커맨드를 단독으로 다시 실행하는 것은 우회가 아니다. "
+            "그 거부 때문에 필수 작업이나 검증을 진행할 수 없으면 "
             "5번에 따라 중단하고 \"blocked_reason\" 에 거부된 명령을 적어라.\n\n---\n\n")
+
+    def test_ac_command_runs_alone(self, executor):
+        line = self._line(executor._build_preamble("", ""), "4. AC(Acceptance Criteria)")
+        assert "AC 커맨드는 적힌 그대로 한 줄만 실행한다" in line
+        assert "이어 붙인 명령은 통째로 거부된다" in line
+        assert "출력이나 결과 파일은 커맨드가 끝난 뒤 따로 읽는다." in line
+
+    def test_rerunning_alone_is_not_bypass(self, executor):
+        line = self._line(executor._build_preamble("", ""), "7. 권한이 거부된")
+        assert line.startswith("7. 권한이 거부된 명령을 다른 방법으로 우회하지 마라. "
+                               "다른 명령과 이어 붙이거나 감싸서 거부된 것이면, "
+                               "허용된 커맨드를 단독으로 다시 실행하는 것은 우회가 아니다. 그 거부 때문에")
 
 
 # ---------------------------------------------------------------------------
