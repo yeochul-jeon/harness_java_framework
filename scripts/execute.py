@@ -8,11 +8,13 @@ Usage:
 
 import argparse
 import contextlib
+import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -70,6 +72,7 @@ class StepExecutor:
     BUILD_TIMEOUT_HEAD = "AC 빌드 시간 초과"
     SESSION_TIMEOUT = 1800
     SESSION_TIMEOUT_HEAD = "세션 시간 초과"
+    NO_CHANGE_HEAD = "[변경 없이 실패 — 재시도하지 않음]"
     _UNCHECKED = object()  # _session_branch 를 _execute_single_step 이 아직 적지 않았다(브랜치 비교를 하지 않는다).
     EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     BUILD_FILES = {"pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
@@ -451,6 +454,74 @@ class StepExecutor:
                     s.pop("scope_warnings", None)
         if paths and not (after_build and prev == items):
             print(f"  ⚠ 범위 밖 변경 {len(paths)}건 — " + "; ".join(shown))
+
+    def _tree_fingerprint(self) -> Optional[str]:
+        """phases/ 밖 작업 트리 상태의 해시. 뜨지 못하면 WARN 을 찍고 None.
+
+        변경·미추적 경로는 상태 코드와 내용(일반 파일만 읽는다)을, 추적 파일 전체는 크기·mtime 을 넣는다 — git 이 같다고
+        보는 쓰기(assume-unchanged·skip-worktree·줄 끝 정규화)도 잡는다. git 에 쓰지 않는다(--no-optional-locks).
+        .gitignore 에 든 미추적 파일과 저장소 밖 링크 대상의 내용은 들어가지 않고, 서브모듈은 내부 내용을 비교하지 않는다
+        (git 이 보고하는 상태 변화만 들어간다) — 그런 것만 바꾼 시도는 「변경 없음」으로 볼 수 있다.
+        """
+        try:
+            r = subprocess.run(
+                ["git", "--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                 "--", ".", ":(exclude)phases"],
+                cwd=self._root, capture_output=True,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"git status: {r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+            h = hashlib.sha256()
+            entries = r.stdout.split(b"\0")
+            i = 0
+            while i < len(entries):
+                e = entries[i]
+                i += 1
+                if not e:
+                    continue
+                paths = [e[3:]]
+                if any(c in (b"R", b"C") for c in (e[:1], e[1:2])):  # -z 형식: 옮긴 항목은 원래 경로가 다음 항목으로 따로 온다
+                    paths.append(entries[i])
+                    i += 1
+                h.update(e[:2] + b"\0")
+                for rel in paths:
+                    full = os.path.join(os.fsencode(self._root), rel)
+                    h.update(rel + b"\0")
+                    try:
+                        st = os.lstat(full)
+                    except FileNotFoundError:
+                        h.update(b"0")
+                    else:
+                        if stat.S_ISLNK(st.st_mode):
+                            h.update(b"L" + os.readlink(full))
+                        elif stat.S_ISDIR(st.st_mode):
+                            h.update(b"D")
+                        elif stat.S_ISREG(st.st_mode):
+                            with open(full, "rb") as f:
+                                digest = hashlib.sha256(f.read()).digest()
+                            h.update(b"F" + (b"x" if st.st_mode & 0o111 else b"-") + digest)
+                        else:  # FIFO·소켓·장치는 열지 않는다(FIFO 는 open 에서 멈춘다)
+                            h.update(b"S%o" % stat.S_IFMT(st.st_mode))
+                    h.update(b"\0")
+            r = subprocess.run(
+                ["git", "--no-optional-locks", "ls-files", "-z", "--", ".", ":(exclude)phases"],
+                cwd=self._root, capture_output=True,
+            )
+            if r.returncode != 0:
+                raise RuntimeError(f"git ls-files: {r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+            h.update(b"\0ls-files\0")
+            for rel in r.stdout.split(b"\0"):
+                if not rel:
+                    continue
+                try:
+                    st = os.lstat(os.path.join(os.fsencode(self._root), rel))
+                    h.update(rel + b"\0%d %d\0" % (st.st_size, st.st_mtime_ns))
+                except FileNotFoundError:
+                    h.update(rel + b"\0-\0")
+            return h.hexdigest()
+        except Exception as e:
+            print(f"  WARN: 변경 확인 실패 — {type(e).__name__}: {e}")
+            return None
 
     def _commit_state(self, step_num: int, note: str):
         """phases/ 상태 파일만 커밋한다. 빌드를 통과하지 않은 코드는 staged 여도 커밋에 넣지 않고 작업 트리에 둔다."""
@@ -841,9 +912,12 @@ class StepExecutor:
             # 세션 커밋 감지는 시도마다 직전 값과 비교한다 — 앞 시도의 빌드가 HEAD 를 바꿨어도 다음 세션 탓으로 돌리지 않는다.
             git_before = self._git_state()
             self._session_branch = git_before[1]
+            # 세션이 phases/ 밖을 바꿨는지는 시도마다 세션 직전·직후로 본다(빌드 전). 다른 프로세스가 쓴 것도 변경으로 본다.
+            tree_before = self._tree_fingerprint()
             with progress_indicator(tag) as pi:
                 out = self._invoke_claude(step, preamble)
             elapsed = int(pi.elapsed)
+            tree_after = self._tree_fingerprint()
 
             git_after = self._git_state()
             violation = self._session_git_violation(git_before, git_after)
@@ -975,7 +1049,12 @@ class StepExecutor:
             timed_out = session_err is not None or (
                 build_err is not None and build_err.startswith(self.BUILD_TIMEOUT_HEAD))
 
-            if attempt < self.MAX_RETRIES and not timed_out:
+            # 세션이 정상 종료(exit 0)하고 아무것도 바꾸지 않은 채 실패했으면 같은 지시로 다시 돌려도 같다 — 사람에게 넘긴다.
+            # 빌드 실패는 재시도한다(빌드 오류가 다음 세션에 새로 전달된다). exit code 가 0 이 아니거나 없어도 재시도한다(일시 장애일 수 있다).
+            no_change = (build_err is None and out.get("exitCode") == 0
+                         and tree_before is not None and tree_before == tree_after)
+
+            if attempt < self.MAX_RETRIES and not timed_out and not no_change:
                 for s in index["steps"]:
                     if s["step"] == step_num:
                         s["status"] = "pending"
@@ -987,7 +1066,12 @@ class StepExecutor:
                 for s in index["steps"]:
                     if s["step"] == step_num:
                         s["status"] = "error"
-                        s["error_message"] = err_msg if timed_out else f"[{self.MAX_RETRIES}회 시도 후 실패] {err_msg}"
+                        if timed_out:
+                            s["error_message"] = err_msg
+                        elif no_change and attempt < self.MAX_RETRIES:
+                            s["error_message"] = f"{self.NO_CHANGE_HEAD} {err_msg}"
+                        else:
+                            s["error_message"] = f"[{self.MAX_RETRIES}회 시도 후 실패] {err_msg}"
                         s["failed_at"] = ts
                 self._write_json(self._index_file, index)
                 self._update_top_index("error")
@@ -995,6 +1079,9 @@ class StepExecutor:
                 self._commit_state(step_num, f"{step_name} 실패 기록")
                 print(f"  ✗ Step {step_num}: {step_name} failed after {attempt} attempts [{elapsed}s]")
                 print(f"    Error: {err_msg}")
+                if no_change and not timed_out and attempt < self.MAX_RETRIES:
+                    print(f"    세션이 phases/ 밖 파일을 바꾸지 않고 실패해 재시도하지 않았다 — "
+                          f"step 파일을 고치거나 원인을 해결한 뒤 복구 절차로 다시 실행하라.")
                 print(f"    빌드를 통과하지 않은 변경은 커밋하지 않고 작업 트리에 남겼다(git status).")
                 sys.exit(1)
 

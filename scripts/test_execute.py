@@ -2667,3 +2667,296 @@ class TestPreambleDeadEnds:
             "\n6. 커밋하지 마라. 실행기가 AC 빌드를 다시 돌려 통과하면 커밋한다.\n"
             "7. 권한이 거부된 명령을 다른 방법으로 우회하지 마라. 그 거부 때문에 필수 작업이나 검증을 진행할 수 없으면 "
             "5번에 따라 중단하고 \"blocked_reason\" 에 거부된 명령을 적어라.\n\n---\n\n")
+
+
+# ---------------------------------------------------------------------------
+# 변경 없이 실패한 시도는 재시도하지 않는다
+# ---------------------------------------------------------------------------
+
+A_SRC = "src/main/java/app/A.java"
+NO_CHANGE = "[변경 없이 실패 — 재시도하지 않음]"
+
+
+def _ok(act=None):
+    """세션 대역 동작: act(root) 를 돌리고 exit code 0 으로 끝난 것처럼 돌려준다."""
+    def run(root):
+        if act:
+            act(root)
+        return {"exitCode": 0}
+    return run
+
+
+class TestNoChangeNoRetry:
+    """세션이 exit 0 으로 끝나고 phases/ 밖을 하나도 바꾸지 않은 채 실패하면 재시도하지 않고 error 로 끝낸다."""
+
+    @pytest.fixture
+    def repo(self, executor, top_index, git_repo, tmp_project):
+        _seed(git_repo, tmp_project, {A_SRC: "class A {}\n", "run.sh": "echo hi\n"})
+        executor._build_cmd = "true"
+        return git_repo
+
+    @staticmethod
+    def _refused(executor, g, calls, n, capsys):
+        out = capsys.readouterr().out
+        assert len(calls) == n
+        s = _head_step2(g)
+        assert s["status"] == "error" and "failed_at" in s
+        assert s["error_message"].startswith(NO_CHANGE + " ")
+        top = json.loads((Path(executor._root) / "phases/index.json").read_text())
+        assert top["phases"][0]["status"] == "error"
+        assert g("log", "-1", "--format=%s").strip() == f"{SUCCESS_MSG} 실패 기록"
+        paths = g("show", "--name-only", "--format=", "HEAD").split()
+        assert paths and all(p.startswith("phases/") for p in paths)
+        assert f"failed after {n} attempts" in out
+        assert "재시도하지 않았다" in out
+        return s, out
+
+    def _retried(self, executor, g, calls, capsys):
+        out = capsys.readouterr().out
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        s = _head_step2(g)
+        assert s["status"] == "error"
+        assert s["error_message"].startswith(f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] ")
+        assert "재시도하지 않았다" not in out
+        return s, out
+
+    # --- 거절하는 경우 ---
+
+    def test_error_without_change_is_not_retried(self, executor, repo, capsys):
+        calls = _session_acts(executor, [_ok()], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        s, _ = self._refused(executor, repo, calls, 1, capsys)
+        assert s["error_message"] == f"{NO_CHANGE} 막힘"
+
+    def test_no_status_without_change_is_not_retried(self, executor, repo, capsys):
+        calls = []
+
+        def fake_invoke(step, preamble):  # 상태 파일에 아무것도 쓰지 않는다
+            calls.append(preamble)
+            return {"exitCode": 0}
+        executor._invoke_claude = fake_invoke
+        before = executor._index_file.read_bytes()
+        assert _step2_now(executor)["status"] == "pending" and before
+        assert _run_step(executor) == 1
+        s, _ = self._refused(executor, repo, calls, 1, capsys)
+        assert s["error_message"] == f"{NO_CHANGE} Step did not update status"
+
+    def test_change_under_phases_only_is_not_retried(self, executor, repo, capsys):
+        def act(root):
+            (root / "phases/ABC-1234/step2.md").write_text("# Step 2: UI\n\n고쳤다.")
+            _write(root, "phases/ABC-1234/note.md", "메모\n")
+            subprocess.run(["git", "add", "phases/ABC-1234/step2.md"], cwd=root, check=True)
+        calls = _session_acts(executor, [_ok(act)], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        self._refused(executor, repo, calls, 1, capsys)
+
+    def test_second_attempt_without_further_change_stops(self, executor, repo, capsys):
+        calls = _session_acts(executor, [_ok(lambda r: _write(r, A_SRC, "class A { int x; }\n")), _ok()],
+                              "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        self._refused(executor, repo, calls, 2, capsys)
+
+    def test_untouched_change_from_before_run_is_not_retried(self, executor, repo, tmp_project, capsys):
+        _write(tmp_project, A_SRC, "class A { int before; }\n")
+        _write(tmp_project, "src/New.java", "class New {}\n")
+        calls = _session_acts(executor, [_ok()], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        self._refused(executor, repo, calls, 1, capsys)
+
+    # --- 거절하지 않는 경우 ---
+
+    @pytest.mark.parametrize("act", [
+        lambda r: _write(r, A_SRC, "class A { int x; }\n"),
+        lambda r: _write(r, "src/B.java", "class B {}\n"),
+        lambda r: (r / A_SRC).unlink(),
+        lambda r: subprocess.run(["git", "mv", A_SRC, "src/main/java/app/Moved.java"], cwd=r, check=True),
+        lambda r: os.chmod(r / "run.sh", 0o755),
+    ], ids=["modify", "untracked", "delete", "rename", "exec-bit"])
+    def test_change_keeps_retry(self, executor, repo, capsys, act):
+        flip = []
+
+        def each(root):
+            # 시도마다 새 변경을 낸다: 첫 시도는 act, 뒤 시도는 다른 파일을 바꾼다.
+            if not flip:
+                act(root)
+            else:
+                _write(root, f"src/Extra{len(flip)}.java", "class E {}\n")
+            flip.append(1)
+        calls = _session_acts(executor, [_ok(each)], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        self._retried(executor, repo, calls, capsys)
+
+    def test_change_to_already_changed_file_keeps_retry(self, executor, repo, tmp_project, capsys):
+        _write(tmp_project, A_SRC, "class A { int before; }\n")
+        n = []
+
+        def act(root):
+            n.append(1)
+            _write(root, A_SRC, f"class A {{ int v{len(n)}; }}\n")
+        calls = _session_acts(executor, [_ok(act)], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        self._retried(executor, repo, calls, capsys)
+
+    def test_build_failure_without_change_keeps_retry(self, executor, repo, capsys):
+        calls = _session_acts(executor, [_ok()], "completed", summary="UI")
+        executor._build_cmd = "exit 1"
+        assert _run_step(executor) == 1
+        self._retried(executor, repo, calls, capsys)
+
+    @pytest.mark.parametrize("ret", [{"exitCode": 1}, {}], ids=["exit-1", "no-exit-code"])
+    def test_nonzero_or_missing_exit_code_keeps_retry(self, executor, repo, capsys, ret):
+        calls = _session_acts(executor, [lambda r: dict(ret)], "pending")
+        assert _run_step(executor) == 1
+        self._retried(executor, repo, calls, capsys)
+
+    @pytest.mark.parametrize("fail_at", [{0}, {1}, {0, 1}], ids=["before", "after", "both"])
+    def test_fingerprint_failure_warns_and_keeps_retry(self, executor, repo, capsys, monkeypatch, fail_at):
+        real_run = ex.subprocess.run
+        seen = []
+
+        def run(cmd, *a, **kw):
+            if ":(exclude)phases" in cmd:
+                k = len(seen)
+                seen.append(1)
+                if k in fail_at:  # 첫 시도의 직전(0)·직후(1) 지문만 실패시킨다
+                    return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: boom")
+            return real_run(cmd, *a, **kw)
+        monkeypatch.setattr(ex.subprocess, "run", run)
+        calls = _session_acts(executor, [_ok()], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        assert len(calls) == 2  # 첫 시도는 재시도, 둘째 시도는 지문이 둘 다 떠져 거절
+        out = capsys.readouterr().out
+        assert out.count("WARN: 변경 확인 실패 — ") == len(fail_at)
+        assert _head_step2(repo)["error_message"].startswith(NO_CHANGE + " ")
+
+    # --- 부수 효과 ---
+
+    def test_fingerprint_writes_nothing_to_git(self, executor, repo, tmp_project):
+        _write(tmp_project, A_SRC, "class A { int x; }\n")
+        _write(tmp_project, "src/New.java", "class New {}\n")
+        # stat 이 낡은 추적 파일 — 잠금 없이 도는 status 가 아니면 git 이 index 를 새로 쓴다.
+        os.utime(tmp_project / "run.sh", (1, 1))
+        git = Path(tmp_project) / ".git"
+
+        def snap():
+            objs = sum(len(f) for _, _, f in os.walk(git / "objects"))
+            return ((git / "index").read_bytes(), objs, repo("rev-parse", "HEAD"),
+                    repo("--no-optional-locks", "status", "--porcelain"))
+        before = snap()
+        assert executor._tree_fingerprint() is not None
+        assert snap() == before
+
+    # --- 회귀 ---
+
+    def test_last_attempt_message_keeps_old_head(self, executor, repo, capsys):
+        n = []
+
+        def act(root):
+            n.append(1)
+            _write(root, f"src/T{len(n)}.java", "class T {}\n")
+        calls = _session_acts(executor, [_ok(act)], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        s, _ = self._retried(executor, repo, calls, capsys)
+        assert s["error_message"] == f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] 막힘"
+
+    def test_no_change_on_last_attempt_keeps_old_head(self, executor, repo, capsys):
+        n = []
+
+        def act(root):
+            n.append(1)
+            if len(n) < ex.StepExecutor.MAX_RETRIES:  # 마지막 시도만 아무것도 바꾸지 않는다
+                _write(root, f"src/T{len(n)}.java", "class T {}\n")
+        calls = _session_acts(executor, [_ok(act)], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        s, _ = self._retried(executor, repo, calls, capsys)
+        assert s["error_message"] == f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] 막힘"
+
+    # --- 검수 보강 ---
+
+    def test_fifo_in_place_of_tracked_file_does_not_hang(self, executor, repo, tmp_project):
+        import threading
+        p = tmp_project / "run.sh"
+        p.unlink()
+        os.mkfifo(p)
+        res = []
+        t = threading.Thread(target=lambda: res.append(executor._tree_fingerprint()), daemon=True)
+        t.start()
+        t.join(10)
+        hung = t.is_alive()
+        if hung:  # 멈춘 읽기를 풀어 준다(쓰는 쪽을 열었다 닫으면 읽기가 EOF 로 끝난다)
+            os.close(os.open(p, os.O_WRONLY | os.O_NONBLOCK))
+            t.join(10)
+        assert not hung
+        assert res and res[0] is not None
+
+    def test_assume_unchanged_file_edit_keeps_retry(self, executor, repo, capsys):
+        repo("update-index", "--assume-unchanged", A_SRC)
+        n = []
+
+        def act(root):
+            n.append(1)
+            _write(root, A_SRC, f"class A {{ int v{len(n)}; }}\n")
+        calls = _session_acts(executor, [_ok(act)], "error", error_message="막힘")
+        assert repo("status", "--porcelain") == ""
+        assert _run_step(executor) == 1
+        self._retried(executor, repo, calls, capsys)
+
+    def test_rename_record_hashes_both_paths_and_next_record(self, executor, repo, tmp_project, monkeypatch):
+        _seed(repo, tmp_project, {"src/a b.java": "class AB {}\n", "src/z z.java": "class Z {}\n"})
+        repo("mv", "src/a b.java", "src/c d.java")
+        _write(tmp_project, "src/z z.java", "class Z { int x; }\n")
+        assert repo("status", "--porcelain=v1", "-z").startswith("R  src/c d.java\0src/a b.java\0")
+        log = []
+
+        class Rec:
+            def __init__(self, data=b""):
+                pass
+
+            def update(self, b):
+                log.append(bytes(b))
+
+            def digest(self):
+                return b"d"
+
+            def hexdigest(self):
+                return "h"
+        import types
+        monkeypatch.setattr(ex, "hashlib", types.SimpleNamespace(sha256=Rec))
+        assert executor._tree_fingerprint() == "h"
+        i = log.index(b"R \0")
+        assert log[i + 1] == b"src/c d.java\0"
+        j = log.index(b"src/a b.java\0", i)
+        assert log[j + 1:j + 3] == [b"0", b"\0"]  # 원래 경로는 작업 트리에 없다
+        k = log.index(b" M\0", j)
+        assert k == j + 3 and log[k + 1] == b"src/z z.java\0"
+
+    def test_file_read_error_warns_and_keeps_retry(self, executor, repo, tmp_project, capsys, monkeypatch):
+        import builtins
+        _write(tmp_project, A_SRC, "class A { int before; }\n")
+        real_open = builtins.open
+
+        def bad_open(f, *a, **kw):
+            if os.fsdecode(f).endswith(A_SRC):
+                raise PermissionError("읽기 거부")
+            return real_open(f, *a, **kw)
+        monkeypatch.setattr(ex, "open", bad_open, raising=False)
+        calls = _session_acts(executor, [_ok()], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        out = capsys.readouterr().out
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        assert out.count("WARN: 변경 확인 실패 — PermissionError: 읽기 거부") == 2 * ex.StepExecutor.MAX_RETRIES
+        assert _head_step2(repo)["error_message"].startswith(f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] ")
+
+    def test_ls_files_failure_warns_and_keeps_retry(self, executor, repo, capsys, monkeypatch):
+        real_run = ex.subprocess.run
+
+        def run(cmd, *a, **kw):
+            if "ls-files" in cmd and ":(exclude)phases" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: boom")
+            return real_run(cmd, *a, **kw)
+        monkeypatch.setattr(ex.subprocess, "run", run)
+        calls = _session_acts(executor, [_ok()], "error", error_message="막힘")
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        assert capsys.readouterr().out.count("WARN: 변경 확인 실패 — RuntimeError: git ls-files: fatal: boom") \
+            == 2 * ex.StepExecutor.MAX_RETRIES
