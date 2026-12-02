@@ -2208,3 +2208,386 @@ class TestSessionCannotChangeAllowedTools:
         idx = self._run(executor, lambda i: None)
         assert idx["allowed_tools"] == ["Bash(make *)"]
         assert "allowed_tools 를 바꿨다" not in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 범위 밖 변경 경고(scope_warnings)
+# ---------------------------------------------------------------------------
+
+APP = "src/main/java/app/**"
+CTL = "other/Ctl.java"
+SCOPE_SEED = {
+    "src/main/java/app/A.java": "class A {}\n",
+    "src/main/java/app/Old.java": "class Old {}\n",
+    "other/Out.java": "class Out {}\n",
+    "other/Del.java": "class Del {}\n",
+    ".gitignore": "build/\ngen/\n",
+}
+
+
+def _scope_md(*items, body=None):
+    """step 파일. items 는 「범위」 칸의 목록 줄(백틱 경로). body 를 주면 칸 본문을 그대로 쓴다."""
+    inner = body if body is not None else "\n".join(f"- `{x}`" for x in items)
+    return ("# Step 2: UI\n\n## 작업\n\nUI를 구현하세요.\n\n## 범위\n\n이 step이 만들거나 고치는 경로다.\n\n"
+            f"{inner}\n\n여기 없는 경로는 고치지 않는다.\n\n## Acceptance Criteria\n\n```bash\n./gradlew build\n```\n")
+
+
+class TestScopeMatch:
+    """「범위」 패턴 뜻: 요소 단위, ** 는 디렉터리 0개 이상(끝이면 1개 이상), glob 없으면 그 아래 전부."""
+
+    @pytest.mark.parametrize("pattern,path,hit", [
+        ("src/main/java/com/example/order/**", "src/main/java/com/example/order/A.java", True),
+        ("src/main/java/com/example/order/**", "src/main/java/com/example/order/sub/B.java", True),
+        ("src/**/A.java", "src/A.java", True),
+        ("src/**/A.java", "src/x/y/A.java", True),
+        ("src/**", "src/a", True),
+        ("src/**", "src", False),
+        ("src/", "src/a/B.java", True),
+        ("src", "src/a/B.java", True),
+        ("src", "src", True),
+        ("src/A.java", "src/A.java", True),
+        ("src/*.java", "src/A.java", True),
+        ("src/*.java", "src/sub/A.java", False),
+        ("src", "srcx/a", False),
+        ("src/a**b", "src/aXb", True),
+        ("src/a**b", "src/a/b", False),
+        ("src/?.java", "src/A.java", False),
+        ("src/?.java", "src/?.java", True),
+        ("src/[ab].java", "src/a.java", False),
+        ("./src", "src/A.java", False),
+        ("/src", "src/A.java", False),
+        ("{저장소 루트 기준 상대 경로}", "src/A.java", False),
+    ])
+    def test_pattern(self, pattern, path, hit):
+        assert ex.StepExecutor._scope_match(pattern, path) is hit
+
+    def test_many_double_stars_finish_fast(self):
+        # 따로 띄운 프로세스에서 재어, 느린 구현이면 시간 상한에서 끊고 실패로 남긴다.
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import execute as ex; t = time.monotonic(); "
+                "r = ex.StepExecutor._scope_match('**/' * 12 + 'A.java', '/'.join(['d'] * 20) + '/B.java'); "
+                "print(r, time.monotonic() - t)")
+        r = subprocess.run([sys.executable, "-c", code, str(Path(__file__).parent)],
+                           capture_output=True, text=True, timeout=10)
+        hit, sec = r.stdout.split()
+        assert hit == "False" and float(sec) < 1.0
+
+
+class TestReadScope:
+    """「범위」 칸 읽기: 옛 양식은 None, 「없음」은 빈 목록, 그 밖의 꼴은 읽기 실패(ValueError)."""
+
+    def test_list_lines(self):
+        text = _scope_md(APP, "src/test/java/app/ATest.java")
+        assert ex.StepExecutor._read_scope(text) == [APP, "src/test/java/app/ATest.java"]
+
+    def test_indented_and_star_bullets(self):
+        text = _scope_md(body="  - `a/**`\n* `b.java`")
+        assert ex.StepExecutor._read_scope(text) == ["a/**", "b.java"]
+
+    def test_old_template_without_heading(self):
+        assert ex.StepExecutor._read_scope("# Step 2: UI\n\nUI를 구현하세요.") is None
+
+    def test_none_word_gives_empty_scope(self):
+        assert ex.StepExecutor._read_scope(_scope_md(body="없음")) == []
+
+    def test_fenced_fake_heading_is_skipped(self):
+        text = ("# Step\n\n````markdown\n## 범위\n\n- `fake/**`\n```\n## 범위\n- `fake2/**`\n````\n\n"
+                "~~~\n## 범위\n- `fake3/**`\n~~~\n\n" + _scope_md("real/**").split("\n", 1)[1])
+        assert ex.StepExecutor._read_scope(text) == ["real/**"]
+
+    def test_section_ends_at_next_heading(self):
+        text = _scope_md("a/**") + "\n## 금지사항\n\n- `b/**` 를 고치지 마라\n"
+        assert ex.StepExecutor._read_scope(text) == ["a/**"]
+
+    @pytest.mark.parametrize("body", [
+        "목록을 적지 않았다",
+        "- 백틱 없는 경로 src/A.java",
+        "- `src/A.java` 와 `src/B.java`",
+    ], ids=["no-list-no-none", "no-backtick", "two-backticks"])
+    def test_unreadable(self, body):
+        with pytest.raises(ValueError):
+            ex.StepExecutor._read_scope(_scope_md(body=body))
+
+
+class TestScopeWarnings:
+    """step 시작 HEAD 대비 「범위」 밖 변경을 scope_warnings 에 적는다. 판정은 그대로."""
+
+    @pytest.fixture
+    def seeded(self, executor, git_repo, tmp_project):
+        _seed(git_repo, tmp_project, SCOPE_SEED)
+        _write(tmp_project, "gen/x.txt", "generated\n")
+        git_repo("add", "-f", "gen/x.txt")
+        git_repo("commit", "-q", "-m", "tracked generated file")
+        executor._build_cmd = "true"
+        return git_repo
+
+    def _complete(self, executor, scope_text, *actions, **extra):
+        (executor._phase_dir / "step2.md").write_text(scope_text)
+        _session_acts(executor, list(actions), "completed", summary="UI", **extra)
+        assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        s = _step2_now(executor)
+        assert s["status"] == "completed"
+        return s.get("scope_warnings")
+
+    @staticmethod
+    def _ctl(root):
+        _write(root, CTL, "class Ctl {}\n")
+
+    # --- 경고 없음(같은 step 에 범위 밖 대조 파일 하나를 두어 그 경로만 경고되는지 본다) ---
+
+    def test_inside_changes_do_not_warn(self, executor, seeded, tmp_project):
+        def act(root):
+            _write(root, "src/main/java/app/New.java", "class New {}\n")
+            _write(root, "src/main/java/app/A.java", "class A { int x; }\n")
+            (root / "src/main/java/app/Old.java").unlink()
+            self._ctl(root)
+        assert self._complete(executor, _scope_md(APP), act) == [f"범위 밖 변경: {CTL}"]
+
+    def test_phases_paths_do_not_warn(self, executor, seeded, tmp_project):
+        _write(tmp_project, "phases/OTHER-1/step0.md", "다른 phase 의 미커밋 파일\n")
+
+        def act(root):
+            _write(root, "phases/ABC-1234/step2-output.json", "{}\n")
+            _write(root, "phases/ABC-1234/step1-output.json", "{}\n")
+            with open(root / "phases/ABC-1234/step2.md", "a") as f:
+                f.write("\n세션이 덧붙인 줄\n")
+            self._ctl(root)
+        assert self._complete(executor, _scope_md(APP), act) == [f"범위 밖 변경: {CTL}"]
+
+    def test_old_template_has_no_field_and_no_warn(self, executor, seeded, tmp_project, capsys):
+        w = self._complete(executor, "# Step 2: UI\n\nUI를 구현하세요.\n", self._ctl, scope_warnings=["심은 값"])
+        assert w is None
+        assert "범위" not in capsys.readouterr().out
+
+    def test_rename_with_both_sides_in_scope(self, executor, seeded, tmp_project):
+        def act(root):
+            (root / "src/main/java/app/Old.java").rename(root / "src/main/java/app/Renamed.java")
+            self._ctl(root)
+        assert self._complete(executor, _scope_md(APP), act) == [f"범위 밖 변경: {CTL}"]
+
+    def test_ignored_untracked_output_does_not_warn(self, executor, seeded, tmp_project):
+        def act(root):
+            _write(root, "build/classes/A.class", "bytes\n")
+            self._ctl(root)
+        assert self._complete(executor, _scope_md(APP), act) == [f"범위 밖 변경: {CTL}"]
+
+    def test_directory_prefix_patterns(self, executor, seeded, tmp_project):
+        def act(root):
+            _write(root, "src/a/B.java", "class B {}\n")
+            _write(root, "srcx/a/C.java", "class C {}\n")
+        assert self._complete(executor, _scope_md("src"), act) == ["범위 밖 변경: srcx/a/C.java"]
+
+    def test_session_widening_scope_keeps_warning(self, executor, seeded, tmp_project):
+        def act(root):
+            step = root / "phases/ABC-1234/step2.md"
+            step.write_text(step.read_text().replace(f"- `{APP}`", f"- `{APP}`\n- `{CTL}`"))
+            self._ctl(root)
+        assert self._complete(executor, _scope_md(APP), act) == [f"범위 밖 변경: {CTL}"]
+
+    def test_missing_step_file_skips_check(self, executor, seeded, tmp_project, capsys):
+        # 실제 _invoke_claude 의 「step 파일 없음」 종료를 탄다 — 범위 검사는 건너뛰고 종료·기록·커밋은 그대로다.
+        (executor._phase_dir / "step2.md").unlink()
+        index_before = executor._index_file.read_text()
+        head_before = seeded("rev-parse", "HEAD")
+        assert _run_step(executor) == 1
+        out = capsys.readouterr().out
+        assert "step2.md not found" in out
+        assert "범위" not in out
+        assert executor._index_file.read_text() == index_before
+        assert "scope_warnings" not in _step2_now(executor)
+        assert seeded("rev-parse", "HEAD") == head_before
+
+    def test_value_before_build_excludes_phases(self, executor, seeded, tmp_project):
+        (executor._phase_dir / "step2.md").write_text(_scope_md(APP))
+
+        def act(root):
+            _write(root, "phases/ABC-1234/step2-output.json", "{}\n")
+            _write(root, "phases/ABC-1234/notes.md", "메모\n")
+            self._ctl(root)
+        _session_acts(executor, [act], "blocked", blocked_reason="API 키")
+        assert _run_step(executor) == 2
+        assert _head_step2(seeded)["scope_warnings"] == [f"범위 밖 변경: {CTL}"]
+
+    # --- 경고 있음 ---
+
+    def test_out_of_scope_modify_add_delete(self, executor, seeded, tmp_project, capsys):
+        def act(root):
+            _write(root, "other/Out.java", "class Out { int x; }\n")
+            _write(root, "other/New.java", "class New {}\n")
+            (root / "other/Del.java").unlink()
+        w = self._complete(executor, _scope_md(APP), act)
+        assert sorted(w) == ["범위 밖 변경: other/Del.java", "범위 밖 변경: other/New.java",
+                             "범위 밖 변경: other/Out.java"]
+        out = capsys.readouterr().out
+        assert "  ⚠ 범위 밖 변경 3건 — " in out and "other/Out.java" in out
+
+    def test_rename_with_one_side_out_of_scope(self, executor, seeded, tmp_project):
+        def act(root):
+            (root / "src/main/java/app/Old.java").rename(root / "other/Old.java")
+        assert self._complete(executor, _scope_md(APP), act) == ["범위 밖 변경: other/Old.java"]
+
+    def test_rename_into_scope_warns_on_old_path(self, executor, seeded, tmp_project):
+        def act(root):
+            (root / "other/Out.java").rename(root / "src/main/java/app/Out.java")
+        assert self._complete(executor, _scope_md(APP), act) == ["범위 밖 변경: other/Out.java"]
+
+    def test_check_leaves_real_index_and_tree_alone(self, executor, seeded, tmp_project):
+        base = seeded("rev-parse", "HEAD").strip()
+        _write(tmp_project, "other/Out.java", "class Out { int x; }\n")
+        _write(tmp_project, "other/Staged.java", "class Staged {}\n")
+        seeded("add", "other/Staged.java")
+        _write(tmp_project, "other/Untracked.java", "class U {}\n")
+        cached, status = seeded("diff", "--cached", "--name-only"), seeded("status", "--porcelain", "-uall")
+        paths = executor._scope_warnings(base, [APP])
+        assert sorted(paths) == ["other/Out.java", "other/Staged.java", "other/Untracked.java"]
+        assert seeded("diff", "--cached", "--name-only") == cached
+        assert seeded("status", "--porcelain", "-uall") == status
+
+    def test_single_star_does_not_cross_directories(self, executor, seeded, tmp_project):
+        def act(root):
+            _write(root, "src/A.java", "class A {}\n")
+            _write(root, "src/sub/A.java", "class A {}\n")
+        assert self._complete(executor, _scope_md("src/*.java"), act) == ["범위 밖 변경: src/sub/A.java"]
+
+    def test_none_scope_warns_on_code_change(self, executor, seeded, tmp_project):
+        def act(root):
+            _write(root, "src/main/java/app/A.java", "class A { int x; }\n")
+        w = self._complete(executor, _scope_md(body="없음"), act)
+        assert w == ["범위 밖 변경: src/main/java/app/A.java"]
+
+    def test_tracked_file_matching_ignore_warns(self, executor, seeded, tmp_project):
+        def act(root):
+            _write(root, "gen/x.txt", "regenerated\n")
+        assert self._complete(executor, _scope_md(APP), act) == ["범위 밖 변경: gen/x.txt"]
+
+    def test_hangul_and_space_path_shown_as_is(self, executor, seeded, tmp_project):
+        rel = "docs/설계 노트/주문 흐름.md"
+
+        def act(root):
+            _write(root, rel, "메모\n")
+        assert self._complete(executor, _scope_md(APP), act) == [f"범위 밖 변경: {rel}"]
+
+    def test_build_change_is_caught_after_build(self, executor, seeded, tmp_project):
+        executor._build_cmd = "echo built >> other/Out.java"
+
+        def act(root):
+            _write(root, "src/main/java/app/A.java", "class A { int x; }\n")
+        assert self._complete(executor, _scope_md(APP), act) == ["범위 밖 변경: other/Out.java"]
+        assert _head_step2(seeded).get("scope_warnings") == ["범위 밖 변경: other/Out.java"]
+
+    def test_more_than_20_is_cut(self, executor, seeded, tmp_project, capsys):
+        def act(root):
+            for i in range(25):
+                _write(root, f"other/many/F{i:02d}.java", "class F {}\n")
+        w = self._complete(executor, _scope_md(APP), act)
+        assert len(w) == 21
+        assert w[:20] == [f"범위 밖 변경: other/many/F{i:02d}.java" for i in range(20)]
+        assert w[20] == "외 5건"
+        assert "  ⚠ 범위 밖 변경 25건 — " in capsys.readouterr().out
+
+    # --- 읽기 실패 ---
+
+    @pytest.mark.parametrize("body", [
+        "목록을 적지 않았다",
+        "- 백틱 없는 경로 src/A.java",
+        "- `src/A.java` 와 `src/B.java`",
+    ], ids=["no-list-no-none", "no-backtick", "two-backticks"])
+    def test_unreadable_scope_warns_once_and_keeps_verdict(self, executor, seeded, tmp_project, capsys, body):
+        executor._build_cmd = "test -f marker || { touch marker; exit 1; }"
+        w = self._complete(executor, _scope_md(body=body), self._ctl, scope_warnings=["심은 값"])
+        assert w is None
+        assert capsys.readouterr().out.count("WARN: 범위 검사 실패 — ") == 1
+        assert SUCCESS_MSG in seeded("log", "--format=%s").splitlines()
+
+
+class TestScopeCheckDoesNotChangeVerdict:
+    """범위 검사가 예외를 던져도 completed·blocked·error·재시도의 종료 코드·기록·커밋이 그대로다."""
+
+    @pytest.fixture
+    def boom(self, executor, git_repo, tmp_project):
+        _seed(git_repo, tmp_project, SCOPE_SEED)
+        (executor._phase_dir / "step2.md").write_text(_scope_md(APP))
+        executor._scope_warnings = MagicMock(side_effect=RuntimeError("범위 검사 폭발"))
+        return executor._scope_warnings
+
+    @staticmethod
+    def _act(root):
+        _write(root, "src/main/java/app/A.java", "class A { int x; }\n")
+
+    @staticmethod
+    def _state_commit_only(g):
+        """마지막 커밋은 phases/ 아래만 담고, 세션의 코드 변경은 작업 트리에 남는다."""
+        paths = g("show", "--name-only", "--format=", "HEAD").split()
+        assert paths and all(p.startswith("phases/") for p in paths)
+        assert " M src/main/java/app/A.java" in g("status", "--porcelain").splitlines()
+
+    def test_completed(self, executor, git_repo, boom, capsys):
+        calls = _session_acts(executor, [self._act], "completed", summary="UI")
+        executor._build_cmd = "true"
+        assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        assert len(calls) == 1
+        assert SUCCESS_MSG in git_repo("log", "--format=%s").splitlines()
+        assert git_repo("status", "--porcelain") == ""
+        s = _head_step2(git_repo)
+        assert s["status"] == "completed" and "scope_warnings" not in s
+        assert boom.call_count == 2  # 판정 전 1회 + 빌드 뒤 1회
+        assert capsys.readouterr().out.count("WARN: 범위 검사 실패 — ") == 2
+
+    def test_blocked(self, executor, git_repo, boom, capsys):
+        _session_acts(executor, [self._act], "blocked", blocked_reason="API 키")
+        executor._build_cmd = "true"
+        assert _run_step(executor) == 2
+        s = _head_step2(git_repo)
+        assert s["status"] == "blocked" and "scope_warnings" not in s
+        assert git_repo("log", "-1", "--format=%s").strip() == f"{SUCCESS_MSG} 중단 기록"
+        self._state_commit_only(git_repo)
+        assert boom.call_count == 1
+        assert "WARN: 범위 검사 실패 — " in capsys.readouterr().out
+
+    def test_error_after_retries(self, executor, git_repo, boom, capsys):
+        calls = _session_acts(executor, [self._act], "completed", summary="UI")
+        executor._build_cmd = "exit 1"
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        s = _head_step2(git_repo)
+        assert s["status"] == "error" and "scope_warnings" not in s
+        assert s["error_message"].startswith(f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패]")
+        assert git_repo("log", "-1", "--format=%s").strip() == f"{SUCCESS_MSG} 실패 기록"
+        assert SUCCESS_MSG not in git_repo("log", "--format=%s").splitlines()
+        self._state_commit_only(git_repo)
+        assert boom.call_count == ex.StepExecutor.MAX_RETRIES
+        assert "WARN: 범위 검사 실패 — " in capsys.readouterr().out
+
+    def test_retry_then_completed(self, executor, git_repo, boom, capsys):
+        calls = _session_acts(executor, [self._act], "completed", summary="UI")
+        executor._build_cmd = "test -f marker || { touch marker; echo BUILD-BOOM; exit 1; }"
+        assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        assert len(calls) == 2 and "BUILD-BOOM" in calls[1]
+        assert SUCCESS_MSG in git_repo("log", "--format=%s").splitlines()
+        assert "scope_warnings" not in _step2_now(executor)
+        assert boom.call_count == 3  # 시도 2회 + 빌드 뒤 1회
+        assert "WARN: 범위 검사 실패 — " in capsys.readouterr().out
+
+    def test_git_failure_outside_repo_warns_and_completes(self, executor, capsys):
+        (executor._phase_dir / "step2.md").write_text(_scope_md(APP))
+        executor._commit_step = MagicMock()
+        _session_acts(executor, [lambda root: None], "completed", summary="UI")
+        executor._build_cmd = "true"
+        assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        s = _step2_now(executor)
+        assert s["status"] == "completed" and "scope_warnings" not in s
+        assert "WARN: 범위 검사 실패 — " in capsys.readouterr().out
+        executor._commit_step.assert_called_once()
+
+    def test_criteria_warnings_and_denials_unchanged(self, executor, git_repo, boom, tmp_project):
+        _seed(git_repo, tmp_project, {TEST_SRC: FOO_TEST})
+
+        def act(root):
+            (root / TEST_SRC).unlink()
+            return {"permissionDenials": ["Bash: git push"]}
+        _session_acts(executor, [act], "completed", summary="UI")
+        executor._build_cmd = "true"
+        assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        s = _step2_now(executor)
+        assert s["criteria_warnings"] == [f"테스트 파일 삭제: {TEST_SRC}"]
+        assert s["permission_denials"] == ["Bash: git push"]
+        assert boom.called

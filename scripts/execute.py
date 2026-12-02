@@ -87,6 +87,9 @@ class StepExecutor:
     DEFAULT_ALLOWED_TOOLS = ["Bash(./gradlew *)", "Bash(./mvnw *)"]
     MIN_CLAUDE_VERSION = "v2.1.259"  # --permission-prompts 를 처음 지원한 판(CLI 문서)
     DENIAL_ITEM_MAX = 120
+    SCOPE_WARN_MAX = 20  # scope_warnings 에 남기는 경로 수 — 넘으면 「외 N건」 한 항목으로 줄인다(index 가 커밋된다).
+    SCOPE_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
+    SCOPE_ITEM_RE = re.compile(r"\s*[-*] ")
     DEFAULT_BRANCH_PREFIX = "feature/"
     DEFAULT_COMMIT_FORMAT = "[{ticket}] {message}"
     TZ = timezone(timedelta(hours=9))
@@ -319,6 +322,135 @@ class StepExecutor:
         finally:
             if tmp and os.path.exists(tmp):
                 os.unlink(tmp)
+
+    @classmethod
+    def _read_scope(cls, text: str) -> Optional[list]:
+        """step 파일의 `## 범위` 칸에서 경로 패턴 목록을 읽는다. 제목이 없으면(옛 양식) None, 「없음」이면 빈 목록.
+
+        코드 펜스 안의 줄은 보지 않는다. 펜스는 여는 문자와 길이를 기억해 같은 문자·같거나 긴 길이로만 닫는다.
+        목록 줄(`- `·`* `)마다 백틱 토막이 정확히 하나여야 한다. 그 밖의 꼴은 ValueError — 빈 범위로 보지 않는다.
+        """
+        fence = None  # (문자, 길이)
+        section = None
+        for line in text.splitlines():
+            m = cls.SCOPE_FENCE_RE.match(line)
+            if fence:
+                mark = m.group(1) if m else ""
+                if mark[:1] == fence[0] and len(mark) >= fence[1] and not line[m.end():].strip():
+                    fence = None
+                continue
+            if m:
+                fence = (m.group(1)[0], len(m.group(1)))
+                continue
+            if section is None:
+                if line == "## 범위":
+                    section = []
+            elif line.startswith("## "):
+                break
+            else:
+                section.append(line)
+        if section is None:
+            return None
+        items = [line for line in section if cls.SCOPE_ITEM_RE.match(line)]
+        if not items:
+            if any("없음" in line for line in section):
+                return []
+            raise ValueError("「범위」 칸에 목록 줄도 「없음」도 없다")
+        patterns = []
+        for line in items:
+            ticks = re.findall(r"`([^`]+)`", line)
+            if len(ticks) != 1:
+                raise ValueError(f"「범위」 목록 줄마다 백틱 경로가 하나여야 한다: {line.strip()}")
+            patterns.append(ticks[0])
+        return patterns
+
+    @staticmethod
+    def _scope_match(pattern: str, path: str) -> bool:
+        """「범위」 패턴이 저장소 루트 기준 경로에 맞는지. `*` 가 없으면 그 경로와 그 아래 전부에 맞는다(끝의 `/` 하나는 뗀다).
+        `/` 로 나눈 요소가 정확히 `**` 면 디렉터리 0개 이상(끝이면 요소 1개 이상), 그 밖의 `*` 는 `/` 를 넘지 않는 0글자 이상.
+        `?`·`[…]`·중괄호는 글자 그대로다."""
+        if "*" not in pattern:
+            if pattern.endswith("/"):
+                pattern = pattern[:-1]
+            return path == pattern or path.startswith(pattern + "/")
+
+        ps, ss = pattern.split("/"), path.split("/")
+        memo = {}  # (패턴 요소 위치, 경로 요소 위치) → 결과. `**` 가 여럿이어도 위치 쌍마다 한 번만 계산한다.
+
+        def walk(i, j):
+            if (i, j) not in memo:
+                if i == len(ps):
+                    hit = j == len(ss)
+                elif ps[i] == "**":
+                    if i == len(ps) - 1:
+                        hit = len(ss) - j >= 1
+                    else:
+                        hit = any(walk(i + 1, k) for k in range(j, len(ss) + 1))
+                elif j == len(ss) or re.fullmatch("[^/]*".join(re.escape(x) for x in ps[i].split("*")), ss[j]) is None:
+                    hit = False
+                else:
+                    hit = walk(i + 1, j + 1)
+                memo[(i, j)] = hit
+            return memo[(i, j)]
+
+        return walk(0, 0)
+
+    def _scope_warnings(self, base: Optional[str], scope: list) -> list:
+        """base 커밋 대비 지금 작업 트리(미추적 포함)의 변경 중 「범위」 밖 경로 목록. phases/ 아래는 늘 뺀다.
+
+        _scan_criteria 와 같이 실제 index 를 복사한 임시 index 에만 git add -A 한다. 옮긴 파일은 양쪽 경로를 따로 본다.
+        실패하면 예외를 던진다 — 부르는 쪽이 WARN 으로 남기고 판정은 바꾸지 않는다.
+        """
+        real = self._run_git("rev-parse", "--git-path", "index")
+        if real.returncode != 0:
+            raise RuntimeError(f"git rev-parse: {real.stderr.strip()[:200]}")
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix="harness-index-")
+            os.close(fd)
+            os.unlink(tmp)
+            real_index = Path(self._root) / real.stdout.strip()
+            if real_index.exists():
+                shutil.copyfile(real_index, tmp)
+            env = {**os.environ, "GIT_INDEX_FILE": tmp}
+            for args in (["add", "-A"], ["diff", "--cached", "--no-renames", "-z", "--name-only", base or self.EMPTY_TREE]):
+                r = subprocess.run(["git", *args], cwd=self._root, env=env, capture_output=True,
+                                   text=True, encoding="utf-8", errors="replace")
+                if r.returncode != 0:
+                    raise RuntimeError(f"git {args[0]}: {r.stderr.strip()[:200]}")
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+        return [p for p in r.stdout.split("\0")
+                if p and not p.startswith("phases/") and not any(self._scope_match(x, p) for x in scope)]
+
+    def _record_scope_warnings(self, index: dict, step_num: int, base: Optional[str], scope: Optional[list],
+                               after_build: bool = False):
+        """범위 밖 변경 경고를 index 의 step 항목 scope_warnings 에 적는다(관찰만 — 판정은 바꾸지 않는다).
+        세션이 이 필드를 적었어도 실행기 값으로 덮어쓴다. scope 가 None 이면(옛 양식·읽기 실패·step 파일 없음) 검사하지 않는다.
+        after_build 면 빌드 전 값과 다를 때만 화면에 다시 보인다."""
+        paths = []
+        if scope is not None:
+            try:
+                paths = self._scope_warnings(base, scope)
+            except Exception as e:
+                # 관찰용 검사다 — 어떤 예외도 빌드·재시도·커밋·실패 기록을 막지 않게 WARN 으로 남긴다.
+                print(f"  WARN: 범위 검사 실패 — {type(e).__name__}: {e}")
+                paths = []
+        shown = paths[:self.SCOPE_WARN_MAX]
+        if len(paths) > self.SCOPE_WARN_MAX:
+            shown.append(f"외 {len(paths) - self.SCOPE_WARN_MAX}건")
+        items = [f"범위 밖 변경: {p}" for p in paths[:self.SCOPE_WARN_MAX]] + shown[self.SCOPE_WARN_MAX:]
+        prev = None
+        for s in index["steps"]:
+            if s["step"] == step_num:
+                prev = s.get("scope_warnings")
+                if items:
+                    s["scope_warnings"] = items
+                else:
+                    s.pop("scope_warnings", None)
+        if paths and not (after_build and prev == items):
+            print(f"  ⚠ 범위 밖 변경 {len(paths)}건 — " + "; ".join(shown))
 
     def _commit_state(self, step_num: int, note: str):
         """phases/ 상태 파일만 커밋한다. 빌드를 통과하지 않은 코드는 staged 여도 커밋에 넣지 않고 작업 트리에 둔다."""
@@ -671,6 +803,15 @@ class StepExecutor:
         prev_error = None
         # 판정 기준 경고는 step 시작 HEAD 대비 누적 변경으로 본다.
         step_base = self._git_state()[0]
+        # 범위 밖 변경 경고의 「범위」는 첫 세션 전에 한 번 읽어 고정한다 — 세션이 step 파일을 고쳐도 검사는 이 값으로 한다.
+        # 프롬프트용 읽기(_invoke_claude, 시도마다)와 따로 읽는다. step 파일이 없으면 범위 검사만 건너뛴다.
+        scope = None
+        try:
+            step_file = self._phase_dir / f"step{step_num}.md"
+            if step_file.exists():
+                scope = self._read_scope(step_file.read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"  WARN: 범위 검사 실패 — {type(e).__name__}: {e}")
 
         no_field = object()
         for attempt in range(1, self.MAX_RETRIES + 1):
@@ -757,6 +898,9 @@ class StepExecutor:
             if warnings:
                 print(f"  ⚠ 판정 기준 변경 {len(warnings)}건 — " + "; ".join(warnings))
 
+            # 범위 밖 변경 경고(관찰만). 세션이 이 필드를 적었어도 실행기 값으로 덮어쓴다.
+            self._record_scope_warnings(index, step_num, step_base, scope)
+
             # 권한 거부 내역(관찰만 — 판정은 바꾸지 않는다). 세션이 이 필드를 적었어도 실행기 값으로 덮어쓴다.
             denials = out.get("permissionDenials") or []
             for s in index["steps"]:
@@ -783,6 +927,8 @@ class StepExecutor:
                             s.pop("summary", None)
 
             if status == "completed" and build_err is None:
+                # 빌드가 만든 범위 밖 변경도 커밋에 들어간다 — 커밋 전에 다시 본다.
+                self._record_scope_warnings(index, step_num, step_base, scope, after_build=True)
                 for s in index["steps"]:
                     if s["step"] == step_num:
                         s["status"] = "completed"
