@@ -298,6 +298,32 @@ if [ -s "$TMP/jout" ]; then
 else
   PASS=$((PASS + 1)); echo "PASS t2-out 시간 초과 때 출력 없음"
 fi
+# t3: 주석 제거 판정 단계에서만 시간 상한을 넘긴 경우. 판정기를 모듈로 불러 judge_all 을 대역으로 감싸고,
+#     주석 제거 판정(strip 참)을 시작할 때 SIGALRM 을 직접 보낸다(3초를 기다리지 않는다). 원문 판정은 진짜를 쓴다.
+T3PY='import os, signal, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import guard_judge as g
+real = g.judge_all
+def judge_all(cmd, strip):
+    if strip:
+        os.kill(os.getpid(), signal.SIGALRM)
+    return real(cmd, strip)
+g.judge_all = judge_all
+sys.exit(g.main())'
+# t3_case <이름> <명령> <기대 rc> <기대 출력(끝 줄바꿈 제외)> <설명>
+t3_case() {
+  printf '%s' "$2" | python3 -c "$T3PY" "$ROOT/.claude/hooks" >"$TMP/jout" 2>/dev/null
+  check "$1" "$3" "$5" $?
+  if [ "$(cat "$TMP/jout")" = "$4" ]; then
+    PASS=$((PASS + 1)); echo "PASS $1-out 출력이 기대와 같음"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL $1-out 출력이 기대와 다름: $(tr '\n\t' '| ' <"$TMP/jout")"
+  fi
+}
+t3_case t3a 'git push -f' 0 "$(printf 'BLOCK\tgit 강제 push(--force-with-lease 포함)\nOK')" '원문이 막으면 주석 제거 판정 없이 차단 출력'
+t3_case t3b 'ls' 0 'OK' '원문이 통과고 주석 제거 판정이 시간 초과면 원문 결과(통과)'
+t3_case t3c 'echo "unclosed' 4 '' '원문이 해석 실패고 주석 제거 판정이 시간 초과면 rc 4'
 
 # v: 명령 끝의 줄바꿈이 판정기까지 간다. 끝이 백슬래시 + 줄바꿈인 명령은 줄 잇기라 해석 실패가 아니다.
 BSNL='echo x \
@@ -354,7 +380,9 @@ guard_case A5 2 2 'git push --force-with-lease'
 guard_case A6 2 2 "echo 'DROP TABLE t;' | psql db"
 guard_case D2 0 0 'ls -la'
 guard_case D3 0 0 'git push origin main'
-guard_case D5 0 2 "echo 'drop table t;' | psql db"
+guard_case D5 2 2 "echo 'drop table t;' | psql db"
+guard_case D7 2 2 "psql -c 'drop table t'"
+guard_case D8 2 2 "psql -c 'Drop Table t'"
 
 # 플래그·앞붙이 변형
 guard_case A3 2 2 'git push origin main --force'
@@ -389,6 +417,7 @@ guard_case C5 2 0 "D=build; mkdir -p \$D; cat > \$D/x.sh <<'EOF'${NL}W=\$1; rm -
 guard_case D1 2 0 "echo 'rm -rf x'"
 guard_case D4 2 0 'grep -n "git reset --hard" docs/x.md'
 guard_case D6 2 0 'grep x <<<"rm -rf y"'
+guard_case D9 2 0 'grep -i "drop table" docs/x.md'
 guard_case E1 2 0 'rm -rf build; echo "unclosed'
 guard_case H16 2 0 "cat <<'EOF'${NL}a${NL}rm -rf x"
 guard_case I7 0 0 "cat <<'END DOC'${NL}rm -r -f x${NL}END DOC"
@@ -491,6 +520,8 @@ guard_case L7 0 0 'grep -n "rm -fr" docs/x.md'
 guard_case L8 0 0 'true # git push -f origin main'
 guard_case L9 0 0 'git checkout -f main'
 guard_case L10 0 0 "git commit -m \"\$(cat <<'EOF'${NL}fix: don't do x${NL}EOF${NL})\""
+guard_case L11 0 0 'true;# git push -f'
+guard_case L13 0 0 "cat <<'EOF'${NL}it's # x; git push -f${NL}EOF"
 
 # 정규식은 통과시키고 판정기가 막는 꼴, 판정기의 한계
 guard_case M1 2 '?' 'rm --recursive --force x'
@@ -503,12 +534,50 @@ guard_case M7 2 0 "bash -n <<'EOF'${NL}rm -fr x${NL}EOF"
 guard_case M8 2 0 'git --version push -f'
 guard_case M9 2 0 'rm -fr --help'
 guard_case M10 2 0 'timeout --help git push -f'
-guard_case M11 1 2 "git push -f origin main # don't"
-guard_case M12 1 0 "ls -la  # it's fine"
-guard_case M13 1 0 "git status # don't"
-guard_case M14 1 0 "# don't forget${NL}ls -la"
+guard_case M11 2 2 "git push -f origin main # don't"
+guard_case M12 0 0 "ls -la  # it's fine"
+guard_case M13 0 0 "git status # don't"
+guard_case M14 0 0 "# don't forget${NL}ls -la"
 guard_case M15 1 0 "echo \$'it\\'s'"
 guard_case M16 1 0 "echo \"\$(printf '%s' \"don't\")\""
+guard_case M17 2 2 "# note${NL}git push -f origin main"
+guard_case M18 2 2 "true;# x${NL}git push -f"
+guard_case M19 2 2 'echo a#b; git push -f'
+guard_case M20 2 2 'echo $#; git push -f'
+guard_case M21 2 2 'echo "${#v}"; git push -f'
+guard_case M22 2 2 'echo "# x"; git push -f'
+guard_case M23 2 2 'echo \# ; git push -f'
+guard_case M24 2 2 "echo ''#b; git push -f"
+guard_case M25 2 2 'echo \ #b; git push -f'
+guard_case M26 2 2 "echo a\\${NL}#b; git push -f"
+guard_case M27 2 2 "true # \"${NL}git push -f"
+guard_case M28 2 2 "true # '${NL}git push -f"
+guard_case M29 2 2 "true # \`${NL}git push -f"
+guard_case M30 2 2 "true # (${NL}git push -f"
+guard_case M31 2 2 "true # x \\${NL}git push -f"
+guard_case M32 2 2 "sh <<'EOF'${NL}# don't${NL}git push -f${NL}EOF"
+guard_case M33 2 2 "cat <<'EOF'${NL}# don't${NL}EOF${NL}git push -f"
+guard_case M34 2 2 "true # <<EOF${NL}git push -f"
+guard_case M35 2 2 'echo `echo a #b`; git push -f'
+guard_case M36 2 2 'echo ${x:- #y}; git push -f'
+guard_case M37 2 2 'echo "$(echo " #x")"; git push -f'
+guard_case M38 2 2 "echo \`echo a #b\`${NL}git push -f"
+guard_case M39 2 2 "echo \"\$(echo a #b${NL})\"; git push -f"
+guard_case M40 2 2 "echo a$(printf '\r')# x; git push -f"
+guard_case L14 2 0 'echo `date` # x; git push -f'
+guard_case L15 1 0 "echo \"\$(date)\" # don't"
+guard_case L16 1 0 "echo \${v} # it's"
+guard_case M41 2 2 'echo ${x:-) #y}; git push -f'
+guard_case M42 2 2 "sh <<EOF${NL}# \$(git push -f)${NL}EOF"
+guard_case M43 1 2 "echo \$'a\\' #b'; git push -f"
+guard_case M44 2 0 "sh <<EOF${NL}true # x; git push -f${NL}EOF"
+guard_case L12 2 0 "sh <<'EOF'${NL}true # x; git push -f${NL}EOF"
+guard_case L17 2 0 "sh <<\\EOF${NL}true # x; git push -f${NL}EOF"
+guard_case L18 2 0 "sh <<\"EOF\"${NL}true # x; git push -f${NL}EOF"
+guard_case M45 2 2 '(( v = ##a )); git push -f'
+guard_case M46 2 0 "sh <<'EOF'${NL}cat <<'X'${NL}# a; git push -f${NL}X${NL}EOF"
+guard_case M47 2 2 "sh <<'EOF'${NL}cat <<'X'${NL}# don't${NL}X${NL}git push -f${NL}EOF"
+guard_case M48 2 '?' 'ls *(#qN); git push -f'
 
 # 사례표 대조: 표의 「사례·지금·바라는 값」 세 칸과 위 호출의 인자가 같은 집합인지 본다.
 # 이스케이프한 `\|` 를 지운 뒤 칸을 센다. 다섯 칸이 아닌 행은 「읽지 못한 값」으로 잡힌다. 명령 칸의 내용은 읽지 않는다.

@@ -21,7 +21,7 @@ judge_failed() {
   exit 1
 }
 
-printf '%s\n' "$cmd" | grep -qE 'rm\s+-rf|git\s+push\s+--force|git\s+reset\s+--hard|DROP\s+TABLE'
+printf '%s\n' "$cmd" | grep -qE 'rm\s+-rf|git\s+push\s+--force|git\s+reset\s+--hard|[Dd][Rr][Oo][Pp]\s+[Tt][Aa][Bb][Ll][Ee]'
 case $? in
   0)
     echo 'BLOCKED: 위험한 명령어가 감지되었습니다.' >&2
