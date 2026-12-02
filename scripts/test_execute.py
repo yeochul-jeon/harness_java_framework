@@ -3239,3 +3239,101 @@ class TestCompletionGitFailureStops:
         assert self._go(executor) == code
         out = capsys.readouterr().out
         assert "WARN: 상태 커밋 실패: 훅이 거부함" in out and "ERROR: " not in out
+
+
+class TestLineBufferedStdout:
+    """stdout 이 파이프여도 세션 뒤·빌드 전에 찍은 줄이 빌드가 도는 동안 나온다."""
+
+    def test_lines_before_build_arrive_while_build_runs(self, tmp_path):
+        import queue
+        import shutil
+        import threading
+
+        root, marks = tmp_path / "proj", tmp_path / "marks"
+        marks.mkdir()
+        started, release = marks / "build-started", marks / "release"
+        (root / "scripts").mkdir(parents=True)
+        shutil.copy(Path(ex.__file__), root / "scripts" / "execute.py")
+        (root / "docs").mkdir()
+        (root / "docs" / "arch.md").write_text("# Arch\n")
+        # 빌드는 표시 파일을 남기고, 시험이 release 를 만들 때까지 기다린다(상한 15초).
+        (root / "hold.sh").write_text(
+            'touch "$HOLD_DIR/build-started"\n'
+            'i=0; while [ ! -f "$HOLD_DIR/release" ] && [ $i -lt 750 ]; do sleep 0.02; i=$((i+1)); done\n'
+            '[ -f "$HOLD_DIR/release" ]\n')  # release 없이 상한에 닿으면 빌드 실패 — 끝난 뒤 읽은 줄을 early 로 보지 않게.
+        (root / "CLAUDE.md").write_text("# Rules\n\n## 명령어\n\n```\ntrue\nsh hold.sh\ntrue\ntrue\n```\n")
+        pdir = root / "phases" / "p"
+        pdir.mkdir(parents=True)
+        (pdir / "index.json").write_text(json.dumps({"project": "T", "phase": "p", "steps": [
+            {"step": 0, "name": "first", "status": "pending"}]}))
+        (pdir / "step0.md").write_text("# Step 0\n")
+
+        # 가짜 세션: step 을 completed 로 적고 권한 거부 1건을 낸다 — 빌드 전에 「⚠ 권한 거부」 줄이 찍힌다.
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        fake = bin_dir / "claude"
+        fake.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os
+            p = os.path.join("phases", "p", "index.json")
+            idx = json.load(open(p))
+            idx["steps"][0]["status"] = "completed"
+            idx["steps"][0]["summary"] = "done"
+            json.dump(idx, open(p, "w"))
+            print(json.dumps({{"permission_denials": [
+                {{"tool_name": "Bash", "tool_input": {{"command": "make clean"}}}}]}}))
+            """))
+        fake.chmod(0o755)
+
+        env = dict(os.environ)
+        # git 훅 안에서 돌려도 임시 저장소 밖을 건드리지 않게 저장소를 가리키는 git 변수를 지운다.
+        for k in ("PYTHONUNBUFFERED", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+                  "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"):
+            env.pop(k, None)
+        env.update({
+            "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}", "HOLD_DIR": str(marks),
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        })
+        for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-q", "-m", "init"]):
+            subprocess.run(["git", *args], cwd=root, env=env, check=True, capture_output=True)
+
+        proc = subprocess.Popen([sys.executable, str(root / "scripts" / "execute.py"), "p"],
+                                cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        lines = queue.Queue()
+        reader = threading.Thread(target=lambda: [lines.put(l) for l in proc.stdout], daemon=True)
+        reader.start()
+        seen = []
+
+        def read_so_far(text):
+            while not lines.empty():
+                seen.append(lines.get())
+            return any(text in l for l in seen)
+
+        try:
+            assert _wait_until(started.exists, 10), "빌드가 시작되지 않았다"
+            early = _wait_until(lambda: read_so_far("⚠ 권한 거부 1건"), 3)
+        finally:
+            release.touch()
+            try:
+                code = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                reader.join(timeout=5)
+        read_so_far("")
+        out = "".join(seen)
+        assert code == 0, out
+        assert "✓ Step 0: first" in out
+        assert early, "빌드 전에 찍은 줄이 프로세스 종료 전에 오지 않았다:\n" + out
+
+
+    def test_closed_stdout_does_not_crash(self):
+        # stdout 을 닫고 실행하면 sys.stdout 이 None 이다 — 줄 단위 버퍼링 설정이 그 때문에 죽지 않는다.
+        r = subprocess.run(["sh", "-c", 'exec "$0" "$1" no-such-phase 1>&-', sys.executable, ex.__file__],
+                           stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30)
+        assert "AttributeError" not in r.stderr, r.stderr
+        assert r.returncode == 1, r.stderr  # 없는 phase 의 기존 오류 종료

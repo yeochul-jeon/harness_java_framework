@@ -1173,6 +1173,9 @@ def main():
     parser.add_argument("--push", action="store_true", help="Push branch after completion")
     args = parser.parse_args()
 
+    # 파일·파이프로 돌려도 줄마다 내보낸다 — 블록 버퍼링이면 빌드가 도는 동안 앞 줄이 로그에 나오지 않는다.
+    if sys.stdout is not None:  # stdout 을 닫고 실행하면 None 이다 — 그때 print 는 아무것도 하지 않는다.
+        sys.stdout.reconfigure(line_buffering=True)
     StepExecutor(args.phase_dir, auto_push=args.push).run()
 
 
