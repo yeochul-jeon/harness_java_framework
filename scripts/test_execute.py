@@ -2960,3 +2960,282 @@ class TestNoChangeNoRetry:
         assert len(calls) == ex.StepExecutor.MAX_RETRIES
         assert capsys.readouterr().out.count("WARN: 변경 확인 실패 — RuntimeError: git ls-files: fatal: boom") \
             == 2 * ex.StepExecutor.MAX_RETRIES
+
+
+# ---------------------------------------------------------------------------
+# 완료 경로의 git 실패에서 멈춘다
+# ---------------------------------------------------------------------------
+
+IDX_REL = "phases/ABC-1234/index.json"
+
+
+def _pre_commit(root, body):
+    p = Path(root) / ".git/hooks/pre-commit"
+    p.write_text("#!/bin/sh\n" + body)
+    p.chmod(0o755)
+
+
+ALWAYS_NO = 'echo "훅이 거부함" >&2\nexit 1\n'
+PHASES_NO = ('if git diff --cached --name-only | grep -q "^phases/"; then\n'
+             '  echo "훅이 phases 를 거부함" >&2\n  exit 1\nfi\nexit 0\n')
+
+
+def _inject_git(executor, pred, nth=1):
+    """executor._run_git 대역: pred 에 맞는 nth 번째 호출만 실패시키고, 모든 호출을 기록한다."""
+    real = executor._run_git
+    log, hit = [], []
+
+    def run(*args):
+        log.append(args)
+        if pred(args):
+            hit.append(len(log) - 1)
+            if len(hit) == nth:
+                return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: 주입한 실패")
+        return real(*args)
+    executor._run_git = run
+    return log, hit
+
+
+def _commits_after(log, hit, nth=1):
+    return [a for a in log[hit[nth - 1] + 1:] if a[0] == "commit"]
+
+
+class TestCompletionGitFailureStops:
+    """빌드를 통과한 step 의 stage·커밋, phase 완료 커밋이 실패하면 ERROR 와 exit 1 로 멈춘다."""
+
+    @pytest.fixture
+    def repo(self, executor, top_index, tmp_project, monkeypatch):
+        # 앞 step 은 검증까지 끝난 것으로 두고(completed_at), 실제 pending 인 step 2·3 을 둔다.
+        idx = json.loads(executor._index_file.read_text())
+        for s in idx["steps"][:2]:
+            s["completed_at"] = "2026-01-01T00:00:00+09:00"
+        idx["steps"].append({"step": 3, "name": "api", "status": "pending"})
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        executor._total = 4
+        executor._build_cmd = "true"
+        return _git_init(tmp_project, monkeypatch, ".")
+
+    @staticmethod
+    def _sessions(executor, change=True):
+        n = []
+
+        def act(root):
+            n.append(1)
+            if change:
+                _write(root, f"src/S{len(n)}.java", "class S {}\n")
+        return _session_acts(executor, [act], "completed", summary="요약")
+
+    @staticmethod
+    def _go(executor, check_tree=False):
+        try:
+            if check_tree:
+                executor._check_clean_tree()
+            executor._execute_all_steps("")
+            executor._finalize()
+        except SystemExit as e:
+            return e.code
+        return 0
+
+    @staticmethod
+    def _disk(executor, num):
+        return next(s for s in json.loads(executor._index_file.read_text())["steps"] if s["step"] == num)
+
+    @staticmethod
+    def _subjects(g):
+        return g("log", "--format=%s").splitlines()
+
+    def _stopped_at_step2(self, executor, g, calls, out):
+        assert len(calls) == 1  # step 3 의 세션은 뜨지 않았다
+        assert "ERROR: " in out
+        s = self._disk(executor, 2)
+        assert s["status"] == "completed" and "completed_at" in s
+        assert self._disk(executor, 3)["status"] == "pending"
+        assert "Phase 'ABC-1234' completed!" not in out and "All steps completed!" not in out
+
+    # --- 멈추는 경우 ---
+
+    def test_code_commit_failure_stops(self, executor, repo, tmp_project, capsys):
+        _pre_commit(tmp_project, ALWAYS_NO)
+        _write(tmp_project, "phases/ABC-1234/step3.md", "# Step 3: API\n")  # 아직 커밋되지 않은 step 파일
+        calls = self._sessions(executor)
+        assert self._go(executor) == 1
+        out = capsys.readouterr().out
+        self._stopped_at_step2(executor, repo, calls, out)
+        assert "ERROR: 코드 커밋 실패" in out and "훅이 거부함" in out
+        assert "[ABC-1234] step 2 ui" in out  # 쓰려던 커밋 메시지
+        assert "WARN" not in out
+        assert not any("step 2" in x for x in self._subjects(repo))
+        assert "src/S1.java" in repo("status", "--porcelain", "--untracked-files=all")
+        assert "변경을 버리지 마라" in out and "step*-output.json" in out
+        # 코드와 새 step 파일은 staged, phase index 는 unstaged 로 남는다.
+        staged = repo("diff", "--cached", "--name-only").split()
+        assert "src/S1.java" in staged and "phases/ABC-1234/step3.md" in staged and IDX_REL not in staged
+        assert IDX_REL in repo("diff", "--name-only").split()
+        assert "남은 변경을 모두 직접 커밋한 다음 다시 실행하라" in out
+        assert "아직 커밋되지 않은 step 파일" in out and "코드 커밋이 이미 됐으면 남은 것만" in out
+        assert "git diff --cached --name-only" in out
+        assert "git reset -q HEAD -- 'phases/*/step*-output.json'" in out
+
+    def test_housekeeping_commit_failure_stops(self, executor, repo, tmp_project, capsys):
+        _pre_commit(tmp_project, PHASES_NO)
+        calls = self._sessions(executor)
+        assert self._go(executor) == 1
+        out = capsys.readouterr().out
+        self._stopped_at_step2(executor, repo, calls, out)
+        assert "ERROR: 산출물 기록 커밋 실패" in out and "훅이 phases 를 거부함" in out
+        assert self._subjects(repo)[0] == "[ABC-1234] step 2 ui"
+        assert IDX_REL in repo("diff", "--cached", "--name-only").split()  # 상태 파일은 staged 로 남는다
+
+    def test_staged_output_file_can_be_unstaged_with_shown_command(self, executor, repo, tmp_project, capsys):
+        out_rel = "phases/ABC-1234/step2-output.json"
+
+        def act(root):
+            _write(root, "src/S1.java", "class S {}\n")
+            _write(root, out_rel, "{}\n")
+            subprocess.run(["git", "add", out_rel], cwd=root, check=True)  # 세션이 출력 파일을 미리 stage
+        _session_acts(executor, [act], "completed", summary="요약")
+        _inject_git(executor, lambda a: a[:2] == ("add", "-A"))
+        assert self._go(executor) == 1
+        out = capsys.readouterr().out
+        assert out_rel in repo("diff", "--cached", "--name-only").split()
+        cmd = next(line for line in out.splitlines() if "git reset -q HEAD --" in line)
+        cmd = cmd[cmd.index("`git reset") + 1:]
+        cmd = cmd[:cmd.index("`")]
+        subprocess.run(cmd, shell=True, cwd=tmp_project, check=True)
+        assert out_rel not in repo("diff", "--cached", "--name-only").split()
+        assert (tmp_project / out_rel).exists()
+
+    @pytest.mark.parametrize("pred,nth,what", [
+        (lambda a: a[:2] == ("add", "-A"), 1, "git add"),
+        (lambda a: a[:2] == ("add", "-A"), 2, "git add"),
+        (lambda a: a[0] == "reset" and "-q" in a, 1, "git reset"),
+        (lambda a: a == ("reset", "HEAD", "--", IDX_REL), 1, "git reset"),
+        (lambda a: a == ("diff", "--cached", "--quiet"), 1, "git diff"),
+        (lambda a: a == ("diff", "--cached", "--quiet"), 2, "git diff"),
+    ], ids=["add-before-code", "add-before-record", "reset-outputs", "reset-index", "diff-code", "diff-record"])
+    def test_step_git_failure_stops(self, executor, repo, capsys, pred, nth, what):
+        calls = self._sessions(executor)
+        log, hit = _inject_git(executor, pred, nth)
+        assert self._go(executor) == 1
+        out = capsys.readouterr().out
+        self._stopped_at_step2(executor, repo, calls, out)
+        assert f"ERROR: " in out and what in out and "fatal: 주입한 실패" in out
+        assert _commits_after(log, hit, nth) == []
+        code_commit = "[ABC-1234] step 2 ui" in self._subjects(repo)
+        assert code_commit == (nth == 2)  # 산출물 기록 전 실패만 코드 커밋이 남는다
+
+    @pytest.mark.parametrize("pred", [
+        lambda a: a[:2] == ("add", "-A"),
+        lambda a: a[0] == "reset" and "-q" in a,
+        lambda a: a == ("diff", "--cached", "--quiet"),
+    ], ids=["add", "reset-outputs", "diff"])
+    def test_finalize_git_failure_stops(self, executor, repo, capsys, pred):
+        self._sessions(executor)
+        executor._execute_all_steps("")
+        log, hit = _inject_git(executor, pred)
+        with pytest.raises(SystemExit) as e:
+            executor._finalize()
+        assert e.value.code == 1
+        out = capsys.readouterr().out
+        assert "ERROR: " in out and "fatal: 주입한 실패" in out
+        assert "phase 완료 기록" in out and "Phase 'ABC-1234' completed!" not in out
+        assert _commits_after(log, hit) == []
+
+    def test_phase_done_commit_failure_stops_then_rerun_commits(self, executor, repo, tmp_project, capsys):
+        calls = self._sessions(executor)
+        executor._execute_all_steps("")
+        _pre_commit(tmp_project, ALWAYS_NO)
+        with pytest.raises(SystemExit) as e:
+            executor._finalize()
+        assert e.value.code == 1
+        out = capsys.readouterr().out
+        assert "ERROR: phase 완료 커밋 실패" in out and "훅이 거부함" in out
+        assert "[ABC-1234] phase 완료" in out
+        assert "Phase 'ABC-1234' completed!" not in out
+        assert "[ABC-1234] phase 완료" not in self._subjects(repo)
+        assert "completed_at" in json.loads(executor._index_file.read_text())
+        assert "phase 완료 기록(completed_at)이 파일에는 적혔지만 커밋되지 않았다" in out
+        top_file = json.loads((tmp_project / "phases/index.json").read_text())["phases"][0]
+        top_head = json.loads(repo("show", "HEAD:phases/index.json"))["phases"][0]
+        assert top_file["status"] == "completed" and top_head["status"] != "completed"
+        # 원인을 치우고 다시 실행하면 세션 없이 완료 기록을 커밋한다.
+        (tmp_project / ".git/hooks/pre-commit").unlink()
+        assert self._go(executor, check_tree=True) == 0
+        assert len(calls) == 2
+        assert self._subjects(repo)[0] == "[ABC-1234] phase 완료"
+        assert repo("status", "--porcelain") == ""
+        assert "Phase 'ABC-1234' completed!" in capsys.readouterr().out
+
+    # --- 다시 실행 ---
+
+    def test_rerun_after_code_commit_failure_skips_step(self, executor, repo, tmp_project):
+        _pre_commit(tmp_project, ALWAYS_NO)
+        calls = self._sessions(executor)
+        assert self._go(executor) == 1
+        (tmp_project / ".git/hooks/pre-commit").unlink()
+        repo("add", "-A", "--", ".", ":(exclude,glob)phases/*/step*-output.json")
+        repo("commit", "-q", "-m", "손으로 커밋")
+        assert self._go(executor, check_tree=True) == 0
+        assert len(calls) == 2  # step 2 는 다시 돌지 않았다
+        assert self._disk(executor, 3)["status"] == "completed"
+        assert self._subjects(repo)[:3] == ["[ABC-1234] phase 완료", "[ABC-1234] step 3 산출물 기록",
+                                            "[ABC-1234] step 3 api"]
+
+    def test_rerun_with_only_state_uncommitted(self, executor, repo, tmp_project):
+        _pre_commit(tmp_project, PHASES_NO)
+        calls = self._sessions(executor)
+        assert self._go(executor) == 1
+        (tmp_project / ".git/hooks/pre-commit").unlink()
+        # 사용자가 커밋하지 않고 다시 실행: phases/ 아래만 남아 실행 전 확인을 통과한다.
+        assert self._go(executor, check_tree=True) == 0
+        assert len(calls) == 2
+        # step 2 의 completed 는 step 3 의 산출물 기록 커밋에 처음 들어간다.
+        first = None
+        for h in repo("log", "--reverse", "--format=%H").split():
+            idx = json.loads(repo("show", f"{h}:{IDX_REL}"))
+            if idx["steps"][2]["status"] == "completed":
+                first = repo("log", "-1", "--format=%s", h).strip()
+                break
+        assert first == "[ABC-1234] step 3 산출물 기록"
+
+    # --- 정상 경계 ---
+
+    def test_no_output_file_step_does_not_stop(self, executor, repo, capsys):
+        self._sessions(executor)
+        assert self._go(executor) == 0
+        assert not list(executor._phase_dir.glob("step*-output.json"))
+        assert "ERROR" not in capsys.readouterr().out
+        assert repo("status", "--porcelain") == ""
+
+    def test_state_only_step_does_not_stop(self, executor, repo, capsys):
+        self._sessions(executor, change=False)
+        assert self._go(executor) == 0
+        subj = self._subjects(repo)
+        assert "[ABC-1234] step 2 ui" not in subj and "[ABC-1234] step 2 산출물 기록" in subj
+        assert "ERROR" not in capsys.readouterr().out
+
+    def test_reset_without_match_succeeds_on_real_git(self, executor, repo):
+        assert executor._run_git("reset", "-q", "HEAD", "--", ":(glob)phases/*/step*-output.json").returncode == 0
+        assert executor._run_git("reset", "HEAD", "--", "phases/없는/index.json").returncode == 0
+
+    def test_repo_without_commits_stops_at_branch_check(self, executor, tmp_project, monkeypatch, capsys):
+        for k, v in {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}.items():
+            monkeypatch.setenv(k, v)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=tmp_project, check=True)
+        with pytest.raises(SystemExit) as e:
+            executor._checkout_branch()
+        assert e.value.code == 1
+        assert "ERROR: git을 사용할 수 없거나 git repo가 아닙니다." in capsys.readouterr().out
+
+    # --- 회귀: error·blocked 기록 커밋 실패는 기존대로 WARN ---
+
+    @pytest.mark.parametrize("status,extra,code", [
+        ("blocked", {"blocked_reason": "API 키"}, 2),
+        ("error", {"error_message": "막힘"}, 1),
+    ])
+    def test_state_commit_failure_still_warns(self, executor, repo, tmp_project, capsys, status, extra, code):
+        _pre_commit(tmp_project, ALWAYS_NO)
+        _session_acts(executor, [lambda r: _write(r, "src/X.java", "x\n")], status, **extra)
+        assert self._go(executor) == code
+        out = capsys.readouterr().out
+        assert "WARN: 상태 커밋 실패: 훅이 거부함" in out and "ERROR: " not in out

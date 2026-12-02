@@ -543,33 +543,64 @@ class StepExecutor:
         else:
             print(f"  WARN: 상태 커밋 실패: {r.stderr.strip()}")
 
-    def _add_all(self):
+    def _git_ok(self, r, what: str, step_num: Optional[int], msg: str, ok=(0,)):
+        """완료 경로(step 커밋·phase 완료 커밋)의 git 결과. 반환 코드가 ok 밖이면 ERROR 와 복구 방법을 찍고 exit 1.
+
+        상태 파일은 고치지 않는다 — step 은 빌드를 통과했으니 completed 그대로 두고, 다시 실행하면 그다음부터 간다.
+        step_num 이 None 이면 phase 완료 커밋이다.
+        """
+        if r.returncode in ok:
+            return r
+        print(f"  ERROR: {what} 실패(exit {r.returncode}): {(r.stderr or '').strip()}")
+        print(f"    실행기가 쓰려던 커밋 메시지: {msg}")
+        if step_num is None:
+            print("    모든 step 은 끝났고 phase 완료 기록(completed_at)이 파일에는 적혔지만 커밋되지 않았다.")
+            print("    원인을 해결한 뒤 다시 실행하면 완료 기록 커밋을 다시 시도한다.")
+        else:
+            files = f"phases/{self._phase_dir_name}/index.json"
+            if (Path(self._root) / "phases/index.json").exists():
+                files += ", phases/index.json"
+            print(f"    step {step_num} 은 빌드를 통과해 completed 로 적혔지만 커밋이 끝나지 않았다. 변경은 작업 트리에 남아 있다.")
+            print("    원인을 해결한 뒤 이 브랜치에서 `git status` 로 남은 변경을 확인하고, 남은 변경을 모두 직접 커밋한 다음 다시 실행하라.")
+            print(f"    phases/ 아래의 상태 파일({files})과 아직 커밋되지 않은 step 파일도 넣는다. "
+                  f"코드 커밋이 이미 됐으면 남은 것만 커밋하면 된다.")
+            print("    세션 출력 step*-output.json 은 넣지 않는다 — 스테이징돼 있으면(`git diff --cached --name-only` 로 확인) "
+                  "`git reset -q HEAD -- 'phases/*/step*-output.json'` 으로 내린다(파일은 남는다).")
+            print("    변경을 버리지 마라 — 버리면 completed 로 적힌 step 의 코드가 없는 상태가 된다.")
+        sys.exit(1)
+
+    def _add_all(self, step_num: Optional[int], msg: str):
         """작업 트리 전체를 stage 하되 모든 phase 의 세션 출력 파일(stepN-output.json)은 뺀다.
-        설치한 프로젝트에 무시 규칙이 없어도 커밋에 들어가지 않게 하고, 세션이 미리 stage 해 둔 것도 내린다."""
+        설치한 프로젝트에 무시 규칙이 없어도 커밋에 들어가지 않게 하고, 세션이 미리 stage 해 둔 것도 내린다.
+        실패하면 멈춘다(_git_ok) — step_num·msg 는 그 안내에 쓴다."""
         outputs = "phases/*/step*-output.json"
-        self._run_git("add", "-A", "--", ".", f":(exclude,glob){outputs}")
-        self._run_git("reset", "-q", "HEAD", "--", f":(glob){outputs}")
+        self._git_ok(self._run_git("add", "-A", "--", ".", f":(exclude,glob){outputs}"),
+                     "git add -A", step_num, msg)
+        self._git_ok(self._run_git("reset", "-q", "HEAD", "--", f":(glob){outputs}"),
+                     f"세션 출력 파일 내리기(git reset {outputs})", step_num, msg)
+
+    def _staged(self, step_num: Optional[int], msg: str) -> bool:
+        """stage 된 변경이 있는지. git diff --cached --quiet 의 0 = 없음, 1 = 있음, 그 밖은 실패라 멈춘다."""
+        r = self._git_ok(self._run_git("diff", "--cached", "--quiet"), "staged 변경 확인(git diff --cached)",
+                         step_num, msg, ok=(0, 1))
+        return r.returncode == 1
 
     def _commit_step(self, step_num: int, step_name: str):
         index_rel = f"phases/{self._phase_dir_name}/index.json"
 
-        self._add_all()
-        self._run_git("reset", "HEAD", "--", index_rel)
+        msg = self._commit_msg(f"step {step_num} {step_name}")
+        self._add_all(step_num, msg)
+        self._git_ok(self._run_git("reset", "HEAD", "--", index_rel),
+                     f"phase index 내리기(git reset {index_rel})", step_num, msg)
 
-        if self._run_git("diff", "--cached", "--quiet").returncode != 0:
-            msg = self._commit_msg(f"step {step_num} {step_name}")
-            r = self._run_git("commit", "-m", msg)
-            if r.returncode == 0:
-                print(f"  Commit: {msg}")
-            else:
-                print(f"  WARN: 코드 커밋 실패: {r.stderr.strip()}")
+        if self._staged(step_num, msg):
+            self._git_ok(self._run_git("commit", "-m", msg), "코드 커밋", step_num, msg)
+            print(f"  Commit: {msg}")
 
-        self._add_all()
-        if self._run_git("diff", "--cached", "--quiet").returncode != 0:
-            msg = self._commit_msg(f"step {step_num} 산출물 기록")
-            r = self._run_git("commit", "-m", msg)
-            if r.returncode != 0:
-                print(f"  WARN: housekeeping 커밋 실패: {r.stderr.strip()}")
+        msg = self._commit_msg(f"step {step_num} 산출물 기록")
+        self._add_all(step_num, msg)
+        if self._staged(step_num, msg):
+            self._git_ok(self._run_git("commit", "-m", msg), "산출물 기록 커밋", step_num, msg)
 
     # --- top-level index ---
 
@@ -1117,12 +1148,11 @@ class StepExecutor:
         self._write_json(self._index_file, index)
         self._update_top_index("completed")
 
-        self._add_all()
-        if self._run_git("diff", "--cached", "--quiet").returncode != 0:
-            msg = self._commit_msg("phase 완료")
-            r = self._run_git("commit", "-m", msg)
-            if r.returncode == 0:
-                print(f"  ✓ {msg}")
+        msg = self._commit_msg("phase 완료")
+        self._add_all(None, msg)
+        if self._staged(None, msg):
+            self._git_ok(self._run_git("commit", "-m", msg), "phase 완료 커밋", None, msg)
+            print(f"  ✓ {msg}")
 
         if self._auto_push:
             branch = self._branch_name()
