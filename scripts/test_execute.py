@@ -352,13 +352,16 @@ class TestUpdateTopIndex:
 class TestCheckoutBranch:
     def _mock_git(self, executor, responses):
         call_idx = {"i": 0}
+        calls = []
         def fake_git(*args):
+            calls.append(args)
             idx = call_idx["i"]
             call_idx["i"] += 1
             if idx < len(responses):
                 return responses[idx]
             return MagicMock(returncode=0, stdout="", stderr="")
         executor._run_git = fake_git
+        return calls
 
     def test_already_on_branch(self, executor):
         self._mock_git(executor, [
@@ -375,22 +378,28 @@ class TestCheckoutBranch:
         executor._checkout_branch()
 
     def test_branch_not_exists_create(self, executor):
-        self._mock_git(executor, [
+        calls = self._mock_git(executor, [
             MagicMock(returncode=0, stdout="main\n", stderr=""),
             MagicMock(returncode=1, stdout="", stderr="not found"),
             MagicMock(returncode=0, stdout="", stderr=""),
         ])
-        executor._checkout_branch()
+        assert executor._checkout_branch() is True  # 새 브랜치는 여기서 만들지 않는다 — 시작 전 검사 뒤에 만든다
+        assert not any(c[0] == "checkout" for c in calls)
+        executor._switch_branch(create=True)
+        assert calls[-1] == ("checkout", "-b", "feature/ABC-1234")
 
-    def test_checkout_fails_exits(self, executor):
+    def test_checkout_fails_exits(self, executor, capsys):
         self._mock_git(executor, [
             MagicMock(returncode=0, stdout="main\n", stderr=""),
             MagicMock(returncode=1, stdout="", stderr=""),
             MagicMock(returncode=1, stdout="", stderr="dirty tree"),
         ])
+        assert executor._checkout_branch() is True
         with pytest.raises(SystemExit) as exc_info:
-            executor._checkout_branch()
+            executor._switch_branch(create=True)
         assert exc_info.value.code == 1
+        out = capsys.readouterr().out
+        assert "ERROR: 브랜치 'feature/ABC-1234' checkout 실패." in out and "dirty tree" in out
 
     def test_no_git_exits(self, executor):
         self._mock_git(executor, [
@@ -3393,3 +3402,107 @@ class TestLineBufferedStdout:
                            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30)
         assert "AttributeError" not in r.stderr, r.stderr
         assert r.returncode == 1, r.stderr  # 없는 phase 의 기존 오류 종료
+
+
+
+class TestStartOnRunBranch:
+    """전환한 브랜치의 step 수가 머리 줄과 다르면 한 줄 더 찍고, 새 브랜치는 시작 전 검사를 모두 통과한 뒤에만 만든다."""
+
+    BRANCH = "feature/ABC-1234"
+
+    @staticmethod
+    def _repo(tmp_project, monkeypatch, build="true"):
+        _write(tmp_project, "CLAUDE.md", _commands_md(["true", build, "true", "true"]))
+        return _git_init(tmp_project, monkeypatch, ".")
+
+    @staticmethod
+    def _run(executor):
+        executor._execute_all_steps = lambda *a: None
+        executor._finalize = lambda: None
+        try:
+            executor.run()
+        except SystemExit as e:
+            return e.code
+        return 0
+
+    @staticmethod
+    def _block_step2(executor):
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"][2].update(status="blocked", blocked_reason="API 키")
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+
+    def _no_branch(self, g):
+        assert g("branch", "--list", self.BRANCH) == ""
+        assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+
+    # --- 1건: 전환 뒤 step 수 ---
+
+    def test_steps_line_when_branch_index_differs(self, executor, tmp_project, monkeypatch, capsys):
+        g = self._repo(tmp_project, monkeypatch)
+        g("checkout", "-q", "-b", self.BRANCH)
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"].append({"step": 3, "name": "api", "status": "pending"})
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        g("commit", "-qam", "4 steps")
+        g("checkout", "-q", "main")  # 전환 전 index 는 3개, 전환 뒤 4개
+        assert self._run(executor) == 0
+        out = capsys.readouterr().out
+        assert "| Steps: 3\n" in out
+        line = f"  Steps: 4 (브랜치 {self.BRANCH} 의 index 기준)\n"
+        assert out.count(line) == 1, out
+        assert out.index(f"Branch: {self.BRANCH}") < out.index(line)
+        assert executor._total == 4
+
+    def test_no_steps_line_when_same(self, executor, tmp_project, monkeypatch, capsys):
+        g = self._repo(tmp_project, monkeypatch)
+        g("branch", self.BRANCH)
+        assert self._run(executor) == 0
+        out = capsys.readouterr().out
+        assert f"Branch: {self.BRANCH}" in out and "의 index 기준" not in out
+        assert executor._total == 3
+
+    # --- 2건: 새 브랜치는 시작 전 검사 뒤에 만든다 ---
+
+    def test_new_branch_unverified_build_stops_without_branch(self, executor, tmp_project, monkeypatch, capsys):  # (가)
+        g = self._repo(tmp_project, monkeypatch, build="./gradlew build  # 미검증")
+        assert self._run(executor) == 1
+        out = capsys.readouterr().out
+        assert "ERROR: CLAUDE.md 빌드 커맨드를 쓸 수 없다 — `미검증` 표시가 있다" in out
+        assert "Branch:" not in out
+        self._no_branch(g)
+
+    def test_new_branch_blocked_stops_without_branch(self, executor, tmp_project, monkeypatch, capsys):  # (나)
+        self._block_step2(executor)
+        g = self._repo(tmp_project, monkeypatch)
+        assert self._run(executor) == 2
+        out = capsys.readouterr().out
+        assert "⏸ Step 2 (ui) blocked." in out and "Branch:" not in out
+        self._no_branch(g)
+
+    def test_new_branch_blocked_wins_over_unverified(self, executor, tmp_project, monkeypatch, capsys):  # (다)
+        self._block_step2(executor)
+        g = self._repo(tmp_project, monkeypatch, build="./gradlew build  # 미검증")
+        assert self._run(executor) == 2
+        out = capsys.readouterr().out
+        assert "⏸ Step 2 (ui) blocked." in out and "미검증" not in out
+        self._no_branch(g)
+
+    def test_existing_branch_checked_after_switch(self, executor, tmp_project, monkeypatch, capsys):  # (라)
+        g = self._repo(tmp_project, monkeypatch)
+        g("checkout", "-q", "-b", self.BRANCH)
+        _write(tmp_project, "CLAUDE.md", _commands_md(["true", "./gradlew build  # 미검증", "true", "true"]))
+        g("commit", "-qam", "unverified on branch")
+        g("checkout", "-q", "main")
+        assert self._run(executor) == 1
+        out = capsys.readouterr().out
+        assert out.index(f"Branch: {self.BRANCH}") < out.index("ERROR: CLAUDE.md 빌드 커맨드를 쓸 수 없다")
+        assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == self.BRANCH
+
+    def test_new_branch_created_after_checks_warn_once(self, executor, tmp_project, monkeypatch, capsys):  # (마)
+        g = self._repo(tmp_project, monkeypatch, build="true  # 테스트 미실행")
+        assert self._run(executor) == 0
+        out = capsys.readouterr().out
+        assert out.count("WARN: 빌드 줄에 `테스트 미실행` 표시가 있다") == 1, out
+        assert f"Branch: {self.BRANCH}" in out
+        assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == self.BRANCH
+        assert executor._build_cmd == "true  # 테스트 미실행"

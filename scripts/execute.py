@@ -128,11 +128,14 @@ class StepExecutor:
     def run(self):
         self._print_header()
         self._check_clean_tree()
-        self._checkout_branch()
+        create = self._checkout_branch()
         self._check_blockers()
         self._build_cmd = self._load_build_command()
         # 실행마다 한 번만 읽는다 — 세션이 index 에 적은 값이 이번 실행의 다음 시도·다음 step 을 넓히지 않는다.
         self._allowed_tools = self._load_allowed_tools()
+        if create:
+            # 새 브랜치는 현재 HEAD 에서 따므로 위 검사의 대상 파일이 같다 — 검사를 모두 통과한 뒤에 만든다.
+            self._switch_branch(create=True)
         guardrails = self._load_guardrails()
         self._ensure_created_at()
         self._execute_all_steps(guardrails)
@@ -170,7 +173,8 @@ class StepExecutor:
             print(f"  WARN: commit_format '{self._commit_format}' 형식 오류 — 기본값 사용")
             return self.DEFAULT_COMMIT_FORMAT.format(ticket=self._phase_name, message=message)
 
-    def _checkout_branch(self):
+    def _checkout_branch(self) -> bool:
+        """기능 브랜치로 전환한다. 아직 없으면 만들지 않고 True 를 돌려준다 — run() 이 시작 전 검사 뒤에 만든다."""
         branch = self._branch_name()
 
         r = self._run_git("rev-parse", "--abbrev-ref", "HEAD")
@@ -180,10 +184,16 @@ class StepExecutor:
             sys.exit(1)
 
         if r.stdout.strip() == branch:
-            return
+            return False
 
-        r = self._run_git("rev-parse", "--verify", branch)
-        r = self._run_git("checkout", branch) if r.returncode == 0 else self._run_git("checkout", "-b", branch)
+        if self._run_git("rev-parse", "--verify", branch).returncode != 0:
+            return True
+        self._switch_branch(create=False)
+        return False
+
+    def _switch_branch(self, create: bool):
+        branch = self._branch_name()
+        r = self._run_git("checkout", "-b", branch) if create else self._run_git("checkout", branch)
 
         if r.returncode != 0:
             print(f"  ERROR: 브랜치 '{branch}' checkout 실패.")
@@ -897,6 +907,11 @@ class StepExecutor:
 
     def _check_blockers(self):
         index = self._read_json(self._index_file)
+        steps = len(index["steps"])
+        if steps != self._total:
+            # 머리 줄은 브랜치 전환 전 index 로 찍는다 — 전환한 브랜치의 index 에서 센 수가 다르면 알리고 맞춘다.
+            print(f"  Steps: {steps} (브랜치 {self._branch_name()} 의 index 기준)")
+            self._total = steps
         for s in index["steps"]:
             if s["status"] == "error":
                 print(f"\n  ✗ Step {s['step']} ({s['name']}) failed.")
