@@ -95,7 +95,7 @@ phase가 끝난 뒤 `/harness`에서 교훈 정리를 지시하면, 세션이 �
 ## 구성
 
 ```
-CLAUDE.md                     # 프로젝트 규칙 + 명령어 (검증 커맨드의 단일 진실원)
+CLAUDE.md                     # 프로젝트 규칙 + 명령어 (검증 커맨드의 단일 진실원 — .claude/harness.json이 있으면 그 파일)
 docs/
 ├── PRD.md                    # 무엇을 왜 만드는가
 ├── ARCHITECTURE.md           # 디렉토리 구조·패턴·데이터 흐름
@@ -105,6 +105,7 @@ docs/
 └── STACK_PROFILE.md          # 사내/공용 프레임워크 설정 (선택 — 미사용 시 삭제)
 .claude/
 ├── commands/{bootstrap,harness,review}.md
+├── harness.json              # 커맨드 데이터 파일 (선택 — 틀에 들어 있지 않다. 손으로 만든다)
 └── settings.json             # Stop hook(컴파일 검증, hooks/compile-gate.sh) + 위험 커맨드 차단(hooks/guard-bash.sh + hooks/guard_judge.py)
 scripts/
 ├── execute.py                # step 실행기
@@ -149,13 +150,42 @@ Claude가 응답을 끝낼 때마다 프로젝트 루트에서 컴파일 커맨�
 - 컴파일이 원래 깨져 있는 저장소에서는 응답마다 컴파일 1회와 추가 응답 1회가 더 든다.
   먼저 컴파일을 고치거나, 고칠 때까지 `.claude/settings.json`의 Stop 항목을 빼 둔다.
 - 컴파일이 600초를 넘거나 jq가 없으면 검사 없이 통과한다.
-- 돌리는 커맨드는 `CLAUDE.md` `## 명령어` 코드 블록의 넷째 줄(컴파일)이다. 컴파일 줄에 적힌 커맨드는 응답이 끝날 때마다 프로젝트 루트에서 그대로 실행된다.
+- `.claude/harness.json`이 없으면 돌리는 커맨드는 `CLAUDE.md` `## 명령어` 코드 블록의 넷째 줄(컴파일)이다. 컴파일 줄에 적힌 커맨드는 응답이 끝날 때마다 프로젝트 루트에서 그대로 실행된다.
 - 컴파일 줄을 쓸 수 없으면 — `CLAUDE.md`·`## 명령어` 절·코드 블록이 없거나, 블록이 네 줄이 아니거나, 넷째 줄이 `{`(placeholder)나 `#`로 시작하면 —
   `gradlew`가 있을 때 `sh ./gradlew -q compileJava compileTestJava`, 없고 `mvnw`가 있을 때 `sh ./mvnw -q test-compile`을 돌린다. 둘 다 없으면 검사하지 않는다.
   이때 `## 명령어` 절은 있는데 컴파일 줄을 읽지 못한 것이면 검사하지 못했다는 경고를 내고 통과한다.
 - 다른 빌드 도구를 쓰는 프로젝트는 컴파일 줄에 그 도구의 컴파일 커맨드를 적는다.
+- `.claude/harness.json`이 있으면 그 파일의 `commands.compile`을 돌리고, `CLAUDE.md` 컴파일 줄과 위의 고정 커맨드는 쓰지 않는다.
+  `compile_status`가 `unverified`면 컴파일을 돌리지 않고 검사하지 않았다는 경고를 내고 통과한다.
+  파일이 깨졌으면 — JSON으로 읽을 수 없거나, `commands.compile`이 없거나 비었거나 줄바꿈이 들어 있거나, `compile_status`가 모르는 값이면 — 경고를 내고 검사하지 않는다. 이때도 컴파일 줄이나 고정 커맨드로 넘어가지 않는다.
 - 항상 프로젝트 루트에서 컴파일한다. 세션 중 worktree로 옮겨도 세션을 시작한 프로젝트 루트를 컴파일한다.
 - `execute.py`가 띄우는 step 세션에서도 돈다.
+
+## 커맨드 데이터 파일 (선택)
+
+프로젝트 루트의 `.claude/harness.json`에 커맨드를 적어 두면 `CLAUDE.md` `## 명령어` 블록 대신 이 파일을 쓴다.
+
+```json
+{
+  "commands": {
+    "run": "./gradlew bootRun",
+    "build": "./gradlew build",
+    "test": "./gradlew test",
+    "compile": "./gradlew -q compileJava compileTestJava"
+  },
+  "build_status": "verified",
+  "compile_status": "verified"
+}
+```
+
+- `execute.py`는 `commands.build`와 `build_status`(`verified`·`unverified`·`no-tests`)를 읽는다.
+- 컴파일 검증 hook은 `commands.compile`과 `compile_status`(`verified`·`unverified`)를 읽는다.
+- 파일이 없으면 전과 같이 `CLAUDE.md` `## 명령어` 블록을 쓴다.
+- `/bootstrap`은 아직 이 파일을 만들지 않는다. 손으로 만든다.
+- `.claude/` 아래에 있으므로 step 세션은 이 파일을 고칠 수 없다.
+- 커맨드 값은 한 줄이어야 한다. 줄바꿈이 들어 있으면 쓰지 않는다.
+- 파일이 있는데 쓸 수 없으면 `execute.py`는 멈추고(exit 1), 컴파일 검증 hook은 경고를 내고 검사하지 않는다. 어느 쪽도 `CLAUDE.md` `## 명령어` 블록으로 넘어가지 않는다.
+- 만든 뒤 커밋한다. 커밋하지 않은 채 두면 `execute.py`가 실행 전 작업 트리 확인에서 멈춘다.
 
 ## 브랜치·커밋 규칙 바꾸기
 
@@ -195,6 +225,8 @@ Gradle(8.2.1 wrapper) + Spring Boot 3.1.3 + JDK 17 샘플 프로젝트에서 실
   - 커밋 실패에서 멈춤(1회): 모든 커밋을 거부하는 `pre-commit` 훅을 둔 저장소에서 step이 빌드를 통과한 뒤 `execute.py`가 `ERROR: 코드 커밋 실패 …`와 복구 안내를 찍고 exit 1로 멈추며 커밋이 생기지 않는 것, 훅을 치우고 안내대로 남은 변경을 직접 커밋한 뒤 다시 실행하면 세션을 띄우지 않고 「phase 완료」까지 커밋하는 것 (이전 판은 같은 저장소에서 WARN 두 줄 뒤 완료와 exit 0으로 끝났고 커밋은 없었다)
   - v0.22.0을 설치 절차대로 새로 설치해 이어서 돌린 실행(1회씩): `/bootstrap`으로 문서를 채운 뒤 step 2개짜리 phase를 출력을 파일로 돌려 실행해, 두 step이 재시도 없이 완료·커밋되고 시작 줄이 `Step 0 (0/2 done)`·`Step 1 (1/2 done)`으로 찍히는 것, 세션 뒤·빌드 전 줄이 실행이 끝나기 전에 로그 파일에 나오는 것(빌드가 1초 안팎이라 0.5초 간격으로 본 표본 하나다). 기존 테스트 하나가 실패하는 샘플에서는 `/bootstrap`이 빌드 줄에 `# 미검증`만 달고, `execute.py`가 step을 시작하지 않고 exit 1로 멈추는 것. 설치한 프로젝트의 세션에서 위험 커맨드 차단 hook이 강제 push를 주석이 붙은 꼴로도 막는 것
   - step 세션이 빌드 커맨드를 다른 명령과 이어 붙여 실행하면(`./gradlew build … | tail -6; cd … && grep …` 꼴) 권한 제한에 걸려 거부되는 것(v0.22.0, 같은 step 파일로 띄운 세션 3개 모두). 그중 2개는 거부 경고만 남고 step이 완료됐고, 1개는 세션이 빌드를 단독으로 다시 돌리지 않고 blocked로 멈췄다. v0.23.0에서 step 세션의 「작업 규칙」에 「AC 커맨드는 적힌 그대로 한 줄만 실행한다」를 넣은 뒤에는 같은 step 파일로 띄운 세션 6개에서 거부가 없었다
+  - 커맨드 데이터 파일(v0.28.0, 실제 실행 1회): `## 명령어` 블록은 placeholder로 두고 `.claude/harness.json`만 둔 Gradle 샘플 프로젝트에서 `execute.py`가 `commands.build`로 step 2개를 완료하고, 컴파일 검증 hook이 step 세션마다 `commands.compile`을 실행하는 것 (표식 파일 2줄)
+  - `CLAUDE.md`가 `@` import로 가져온 JSON 파일(`.claude/` 아래 포함)의 값을 세션이 도구 없이 답하는 것 (v0.28.0, 실제 세션 1회)
 - 확인하지 않음
   - 커밋 실패의 나머지 경우: 산출물 기록 커밋·「phase 완료」 커밋만 실패하는 경우, stage·되돌리기·변경 확인 명령이 실패하는 경우, step이 여러 개일 때 다음 step으로 넘어가지 않는 것 (단위 시험으로만 확인)
   - 변경 없는 실패의 나머지 경우: 둘째 시도에서 멈추는 경우, 세션이 상태를 적지 않은 경우, 세션의 exit code가 0이 아니어서 재시도하는 경우, git이 변경으로 보지 않는 쓰기, 변경 확인 실패 (단위 시험으로만 확인)
@@ -212,6 +244,7 @@ Gradle(8.2.1 wrapper) + Spring Boot 3.1.3 + JDK 17 샘플 프로젝트에서 실
   - `/bootstrap`의 빌드 실패 뒤 절차: 기존 실패를 해소한 뒤 다시 검증해 `# 미검증`을 지우는 것, 컴파일이 실패한 경우
   - 터미널 화면의 진행 표시, 브랜치를 전환하면 step 수가 달라지는 실행, 빌드가 오래 걸릴 때 로그가 줄마다 나오는 것
   - 개인 전역 지침·플러그인이 없는 환경 (위 실행들은 그것들을 함께 읽은 세션이었다)
+  - 세션이 프로젝트 `CLAUDE.md`를 메모리 파일로 읽는 것: 위 실제 실행들에 쓴 샘플 프로젝트(임시 폴더의 복제본)에서는 `claude -p` 세션의 메모리 파일 목록에 프로젝트 `CLAUDE.md`가 없었다(원인 미확인). step 세션은 `execute.py`가 프롬프트에 넣은 `CLAUDE.md` 전문으로 프로젝트 규칙을 읽었다
   - `/bootstrap`의 나머지: 멀티모듈, 사내 프레임워크를 쓰는 프로젝트, 빌드가 실패하는 프로젝트, 이미 문서를 채운 프로젝트에서 다시 실행하는 경우, 대화형 세션에서 확인 질문을 주고받는 흐름. 준비도 중 빌드에 걸려 있지만 돌지 않거나 실패를 무시하는 검사 수단, 구조 테스트, 커버리지 하한, 「확인 불가」로 적는 경우, 빌드 커맨드를 좁힌 뒤 다시 세는 경우
 
 ## 프레임워크 자체 테스트

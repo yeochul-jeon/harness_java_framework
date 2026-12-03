@@ -582,5 +582,211 @@ echo ok >./compile.called
 ```
 EOF
 
+# z*: 커맨드 데이터 파일 `.claude/harness.json`. 파일이 있으면 그 파일만 쓴다.
+# hj_proj <이름> : stdin 을 .claude/harness.json 으로 하는 프로젝트를 만든다($d 에 경로를 둔다).
+#   gradlew(rc 1)와, 넷째 줄이 ./md.called 를 남기는 CLAUDE.md 를 함께 둔다. 파일을 쓰는 판이면 둘 다 불리지 않는다.
+#   fixture 의 commands.compile 은 ./hj.called 를 남긴다.
+hj_proj() {
+  d="$TMP/$1"
+  new_proj "$d" && make_wrapper "$d/gradlew" 1 && make_md "$d" <<'EOF' && cat >"$d/.claude/harness.json"
+echo run
+echo build
+echo test
+echo md >./md.called
+EOF
+}
+hj_others_not_called() {
+  not_called "$1" "$d/md.called" 'CLAUDE.md 컴파일 줄'
+  not_called "$1" "$d/gradlew.called" gradlew
+}
+err_one_line() {
+  n=$(grep -c '' "$TMP/err")
+  if [ "$n" = 1 ]; then ok "$1-stderr 한 줄"; else ng "$1-stderr 기대 1줄 실제 ${n}줄"; fi
+}
+
+# za: 파일 정상 + 성공 → 통과, 출력 없음. 모르는 키는 무시한다.
+if hj_proj za <<'EOF'
+{
+  "commands": {
+    "run": "echo run >./run.called",
+    "build": "echo build >./build.called",
+    "test": "echo test >./test.called",
+    "compile": "echo 'HJ-OUT'; echo ok >./hj.called"
+  },
+  "build_status": "no-tests",
+  "compile_status": "verified",
+  "other": [1, 2]
+}
+EOF
+then
+  stop_json "$d" false
+  run_same "$d"
+  check za 0 'harness.json 컴파일 rc 0 → 통과'
+  out_empty za
+  err_empty za
+  called za "$d/hj.called" 'commands.compile'
+  args_are za "$d/hj.called" 'ok'
+  hj_others_not_called za
+  not_called za "$d/run.called" 'commands.run'
+  not_called za "$d/build.called" 'commands.build'
+  not_called za "$d/test.called" 'commands.test'
+else
+  ng 'za 시험 준비 실패'
+fi
+
+# zb: 파일 정상 + 실패 → 차단, 그 커맨드의 출력과 종료 코드가 reason 에
+if hj_proj zb <<'EOF'
+{"commands": {"compile": "echo 'HJ-OUT: Baz.java:5: error'; echo 'HJ-ERR: FAILED' >&2; echo ok >./hj.called; exit 3"}, "compile_status": "verified"}
+EOF
+then
+  stop_json "$d" false
+  run_same "$d"
+  blocked zb 'harness.json 컴파일 rc 3 → 차단'
+  reason_has zb 'HJ-OUT: Baz.java:5: error'
+  reason_has zb 'HJ-ERR: FAILED'
+  reason_has zb '종료 코드 3'
+  called zb "$d/hj.called" 'commands.compile'
+  hj_others_not_called zb
+else
+  ng 'zb 시험 준비 실패'
+fi
+
+# zc: compile_status 가 unverified → 컴파일을 돌리지 않고 경고 후 통과
+if hj_proj zc <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called"}, "compile_status": "unverified"}
+EOF
+then
+  stop_json "$d" false
+  run_same "$d"
+  check zc 1 'compile_status unverified → 경고 후 통과'
+  err_has zc '.claude/harness.json 의 compile_status 가 unverified 라 컴파일을 검사하지 않았습니다'
+  err_one_line zc
+  out_empty zc
+  not_called zc "$d/hj.called" 'commands.compile'
+  hj_others_not_called zc
+else
+  ng 'zc 시험 준비 실패'
+fi
+
+# zd~zo: 쓸 수 없는 파일 → 경고 후 통과(exit 1). 아무것도 실행하지 않는다(CLAUDE.md 줄·gradlew 로 넘어가지 않는다).
+# case_hj_bad <이름> <설명> <경고에 있어야 할 문구> : stdin 을 .claude/harness.json 으로 쓴다.
+case_hj_bad() {
+  hj_proj "$1" || { ng "$1 시험 준비 실패"; return; }
+  stop_json "$d" false
+  run_same "$d"
+  check "$1" 1 "$2 → 경고 후 통과"
+  err_has "$1" '.claude/harness.json'
+  err_has "$1" "$3"
+  err_has "$1" '검사하지 못했습니다'
+  err_one_line "$1"
+  out_empty "$1"
+  not_called "$1" "$d/hj.called" 'commands.compile'
+  hj_others_not_called "$1"
+}
+case_hj_bad zd '깨진 JSON' 'JSON 값 하나로 읽지 못해' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called"
+EOF
+case_hj_bad ze '최상위가 배열' '최상위가 객체가 아니라' <<'EOF'
+[{"commands": {"compile": "echo ok >./hj.called"}}]
+EOF
+case_hj_bad zf 'commands.compile 없음' 'commands.compile' <<'EOF'
+{"commands": {"build": "echo ok >./hj.called"}, "compile_status": "verified"}
+EOF
+case_hj_bad zg 'commands 없음' 'commands.compile' <<'EOF'
+{"compile": "echo ok >./hj.called"}
+EOF
+case_hj_bad zh 'commands.compile 이 숫자' 'commands.compile' <<'EOF'
+{"commands": {"compile": 1}}
+EOF
+case_hj_bad zi 'commands.compile 이 공백뿐' 'commands.compile' <<'EOF'
+{"commands": {"compile": " \t\n "}}
+EOF
+case_hj_bad zj 'compile_status 가 모르는 값' 'compile_status' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called"}, "compile_status": "no-tests"}
+EOF
+case_hj_bad zk 'compile_status 가 null' 'compile_status' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called"}, "compile_status": null}
+EOF
+case_hj_bad zl 'commands 가 문자열' 'commands.compile' <<'EOF'
+{"commands": "echo ok >./hj.called"}
+EOF
+# zm, zn: jq 가 값 하나를 읽은 뒤 실패하거나 값을 더 읽는 파일
+case_hj_bad zm '객체 뒤가 잘린 파일' 'JSON 값 하나로 읽지 못해' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called"}}{
+EOF
+case_hj_bad zn '객체 두 개' 'JSON 값 하나로 읽지 못해' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called"}}
+{"commands": {"compile": "echo ok >./hj.called"}}
+EOF
+case_hj_bad zo '빈 파일' 'JSON 값 하나로 읽지 못해' </dev/null
+# zt~zv: commands.compile 값에 줄바꿈(LF·CR)이 있으면 쓰지 않는다. 커맨드는 한 줄이다.
+# zv 는 표식 쓰기 뒤에 `;` 를 둔다(없으면 표식 파일 이름 끝에 CR 이 붙어 호출 흔적을 못 본다).
+case_hj_bad zt 'commands.compile 가운데 LF' '줄바꿈' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called\necho two"}}
+EOF
+case_hj_bad zu 'commands.compile 끝 LF' '줄바꿈' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called\n"}}
+EOF
+case_hj_bad zv 'commands.compile 끝 CRLF' '줄바꿈' <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called; true\r\n"}}
+EOF
+
+# zp: compile_status 키가 없으면 verified 로 본다
+if hj_proj zp <<'EOF'
+{"commands": {"compile": "echo ok >./hj.called"}}
+EOF
+then
+  stop_json "$d" false
+  run_same "$d"
+  check zp 0 'compile_status 없음 → 실행, 통과'
+  out_empty zp
+  err_empty zp
+  called zp "$d/hj.called" 'commands.compile'
+  hj_others_not_called zp
+else
+  ng 'zp 시험 준비 실패'
+fi
+
+# zq: 큰따옴표·작은따옴표·`$`·공백이 든 커맨드도 그대로 sh -c 에 넘긴다
+if jq -n --arg c 'X=env; printf '\''%s|%s|%s|%s'\'' "a  b" '\''$X'\'' "$X" "$((1+2))" >./hj.called' '{commands: {compile: $c}}' >"$TMP/zq.json" && hj_proj zq <"$TMP/zq.json"; then
+  stop_json "$d" false
+  run_same "$d"
+  check zq 0 '따옴표·$·공백이 든 커맨드 → 통과'
+  out_empty zq
+  err_empty zq
+  args_are zq "$d/hj.called" 'a  b|$X|env|3'
+  hj_others_not_called zq
+else
+  ng 'zq 시험 준비 실패'
+fi
+
+# zr: CLAUDE_PROJECT_DIR 의 파일을 읽어 그 디렉터리에서 돌린다. 프로세스 작업 디렉터리의 파일은 읽지 않는다.
+if hj_proj zr-proc <<'EOF' && hj_proj zr <<'EOF2'
+{"commands": {"compile": "echo proc >./hj.called"}}
+EOF
+{"commands": {"compile": "echo root >./hj.called"}}
+EOF2
+then
+  stop_json "$TMP/zr-proc" false
+  run_hook "$d" "$TMP/zr-proc"
+  check zr 0 'CLAUDE_PROJECT_DIR 의 harness.json 으로 컴파일'
+  args_are zr "$d/hj.called" 'root'
+  not_called zr "$TMP/zr-proc/hj.called" '프로세스 작업 디렉터리의 commands.compile'
+  hj_others_not_called zr
+else
+  ng 'zr 시험 준비 실패'
+fi
+
+# zs: CLAUDE.md·wrapper 없이 파일만 있는 프로젝트 → 그 커맨드로 검사한다
+d="$TMP/zs"
+if new_proj "$d" && printf '%s\n' '{"commands": {"compile": "echo HJ-OUT: only; exit 1"}}' >"$d/.claude/harness.json"; then
+  stop_json "$d" false
+  run_same "$d"
+  blocked zs '파일만 있음 + rc 1 → 차단'
+  reason_has zs 'HJ-OUT: only'
+else
+  ng 'zs 시험 준비 실패'
+fi
+
 echo "통과 $PASS / 실패 $FAIL"
 [ "$FAIL" -eq 0 ]

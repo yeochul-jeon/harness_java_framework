@@ -657,6 +657,11 @@ class StepExecutor:
         줄 전체를 셸에 넘긴다(뒤 주석은 셸이 버린다). 표시·placeholder 판정은 셸 문법을 해석하지 않고
         줄 전체 문자열에서 찾는다 — 따옴표 안에 있어도 거부하는 쪽(안전한 쪽)으로 틀린다.
         """
+        spec_file = Path(self._root) / self.SPEC_FILE
+        if spec_file.exists():
+            # 파일이 있으면 그것만 쓴다 — 잘못돼도 옛 블록으로 넘어가지 않는다(설정 오류가 가려지지 않게).
+            return self._load_build_command_from_spec(spec_file)
+
         def stop(reason: str):
             print(f"  ERROR: CLAUDE.md 빌드 커맨드를 쓸 수 없다 — {reason}")
             print(f"  /bootstrap 을 먼저 실행하라.")
@@ -695,6 +700,45 @@ class StepExecutor:
         if "테스트 미실행" in line:
             print(f"  WARN: 빌드 줄에 `테스트 미실행` 표시가 있다 — AC 빌드는 테스트를 돌리지 않는다: {line}")
         return line
+
+    SPEC_FILE = ".claude/harness.json"
+    BUILD_STATUSES = ("verified", "unverified", "no-tests")
+
+    def _load_build_command_from_spec(self, spec_file: Path) -> str:
+        """`.claude/harness.json` 의 commands.build 와 build_status(없으면 verified)만 읽는다. 다른 키는 보지 않는다.
+
+        상태는 필드로만 본다 — 값 안의 `미검증`·`테스트 미실행` 글자는 판정에 쓰지 않는다.
+        """
+        def stop(reason: str):
+            print(f"  ERROR: {self.SPEC_FILE} 빌드 커맨드를 쓸 수 없다 — {reason}")
+            print(f"  /bootstrap 을 먼저 실행하라.")
+            sys.exit(1)
+
+        try:
+            spec = json.loads(spec_file.read_text(encoding="utf-8"))
+        except ValueError as e:
+            stop(f"JSON 으로 읽을 수 없다: {e}")
+        if not isinstance(spec, dict):
+            stop("최상위가 객체가 아니다")
+        commands = spec.get("commands")
+        build = commands.get("build") if isinstance(commands, dict) else None
+        if not isinstance(build, str) or not build.strip():
+            stop(f"commands.build 가 비어 있지 않은 문자열이 아니다: {json.dumps(build, ensure_ascii=False)}")
+        if "\n" in build or "\r" in build:
+            stop(f"commands.build 에 줄바꿈이 있다 — 커맨드는 한 줄로 적는다: {json.dumps(build, ensure_ascii=False)}")
+        status = spec.get("build_status", "verified")
+        if status not in self.BUILD_STATUSES:
+            stop(f"build_status 가 {' · '.join(self.BUILD_STATUSES)} 중 하나가 아니다: {json.dumps(status, ensure_ascii=False)}")
+
+        if build.lstrip().startswith("#"):
+            stop(f"커맨드 없이 주석만 있다: {build}")
+        if re.search(r"\{[가-힣 ]+\}", build):
+            stop(f"placeholder 그대로다: {build}")
+        if status == "unverified":
+            stop(f"build_status 가 `unverified` 다: {build}")
+        if status == "no-tests":
+            print(f"  WARN: {self.SPEC_FILE} 의 build_status 가 `no-tests` 다 — AC 빌드는 테스트를 돌리지 않는다: {build}")
+        return build
 
     def _load_allowed_tools(self) -> list:
         """기본 허용 목록 뒤에 phase index 의 선택 필드 allowed_tools(문자열 배열)를 붙인다."""

@@ -3646,3 +3646,124 @@ class TestBuildCommandInPrompt:
         pre = executor._build_preamble(guardrails, "")
         assert "규칙 299" in pre
         assert pre.index(self.ITEM) < pre.index("## 프로젝트 규칙 (CLAUDE.md)")
+
+
+class TestHarnessJsonBuildCommand:
+    """.claude/harness.json 이 있으면 그 파일의 commands.build·build_status 만 쓴다. 없으면 CLAUDE.md 블록 그대로."""
+
+    NAME = ".claude/harness.json"
+
+    @staticmethod
+    def _write_json(tmp_project, data):
+        p = tmp_project / ".claude" / "harness.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(data if isinstance(data, str) else json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    @staticmethod
+    def _spec(build="./gradlew build", **extra):
+        d = {"commands": {"run": "./gradlew bootRun", "build": build, "test": "./gradlew test",
+                          "compile": "./gradlew -q compileJava compileTestJava"},
+             "build_status": "verified", "compile_status": "verified"}
+        d.update(extra)
+        return d
+
+    def _exits(self, executor, capsys):
+        with pytest.raises(SystemExit) as e:
+            executor._load_build_command()
+        assert e.value.code == 1
+        out = capsys.readouterr().out
+        assert f"ERROR: {self.NAME} 빌드 커맨드를 쓸 수 없다 — " in out, out
+        return out
+
+    # --- 정상 ---
+
+    def test_file_value_without_claude_md_section(self, executor, tmp_project, capsys):
+        (tmp_project / "CLAUDE.md").write_text("# Rules\n")  # `## 명령어` 절 없음
+        self._write_json(tmp_project, self._spec())
+        assert executor._load_build_command() == "./gradlew build"
+        assert capsys.readouterr().out == ""
+
+    def test_file_value_with_placeholder_block(self, executor, tmp_project):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(["{실행}", "{빌드}", "{테스트}", "{컴파일}"]))
+        self._write_json(tmp_project, self._spec())
+        assert executor._load_build_command() == "./gradlew build"
+
+    def test_file_wins_over_block(self, executor, tmp_project):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))
+        self._write_json(tmp_project, self._spec(build="./gradlew check"))
+        assert executor._load_build_command() == "./gradlew check"
+
+    def test_unknown_keys_ignored(self, executor, tmp_project):
+        self._write_json(tmp_project, self._spec(extra_key={"x": 1}))
+        assert executor._load_build_command() == "./gradlew build"
+
+    def test_status_missing_is_verified(self, executor, tmp_project, capsys):
+        d = self._spec()
+        del d["build_status"]
+        self._write_json(tmp_project, d)
+        assert executor._load_build_command() == "./gradlew build"
+        assert capsys.readouterr().out == ""
+
+    def test_no_tests_warns_once_and_continues(self, executor, tmp_project, capsys):
+        self._write_json(tmp_project, self._spec(build_status="no-tests"))
+        assert executor._load_build_command() == "./gradlew build"
+        out = capsys.readouterr().out
+        assert out.count("WARN:") == 1 and "no-tests" in out and self.NAME in out, out
+
+    def test_marker_text_in_value_not_checked(self, executor, tmp_project, capsys):
+        # 상태는 필드로만 본다 — 값 안의 `미검증`·`테스트 미실행` 글자는 판정에 쓰지 않는다.
+        self._write_json(tmp_project, self._spec(build="./gradlew build  # 미검증 테스트 미실행"))
+        assert executor._load_build_command() == "./gradlew build  # 미검증 테스트 미실행"
+        assert capsys.readouterr().out == ""
+
+    # --- 멈춤: 옛 블록이 정상이어도 넘어가지 않는다 ---
+
+    @pytest.mark.parametrize("data", [
+        "{ not json",
+        "[1, 2]",
+        json.dumps({"build_status": "verified"}),
+        json.dumps({"commands": "./gradlew build"}),
+        json.dumps({"commands": {"run": "x"}}),
+        json.dumps({"commands": {"build": 1}}),
+        json.dumps({"commands": {"build": "   "}}),
+        json.dumps({"commands": {"build": "./gradlew build"}, "build_status": "maybe"}),
+    ], ids=["broken", "not-object", "no-commands", "commands-not-object", "no-build",
+            "build-number", "build-blank", "status-unknown"])
+    def test_bad_file_exits_without_fallback(self, executor, tmp_project, capsys, data):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))
+        self._write_json(tmp_project, data)
+        self._exits(executor, capsys)
+
+    @pytest.mark.parametrize("build", ["./gradlew build\n./gradlew test", "./gradlew build\n", "./gradlew build\r\n"],
+                             ids=["middle-lf", "trailing-lf", "crlf"])
+    def test_newline_in_build_exits(self, executor, tmp_project, capsys, build):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))
+        self._write_json(tmp_project, self._spec(build=build))
+        out = self._exits(executor, capsys)
+        assert "줄바꿈" in out
+        assert json.dumps(build, ensure_ascii=False) in out  # 줄바꿈은 이스케이프해 보인다
+
+    def test_unverified_exits(self, executor, tmp_project, capsys):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))
+        self._write_json(tmp_project, self._spec(build_status="unverified"))
+        out = self._exits(executor, capsys)
+        assert "unverified" in out and "/bootstrap" in out
+
+    def test_placeholder_value_exits(self, executor, tmp_project, capsys):
+        self._write_json(tmp_project, self._spec(build="{빌드}"))
+        assert "placeholder" in self._exits(executor, capsys)
+
+    def test_comment_only_value_exits(self, executor, tmp_project, capsys):
+        self._write_json(tmp_project, self._spec(build="# ./gradlew build"))
+        self._exits(executor, capsys)
+
+    # --- 시작 순서: 새 브랜치는 만들지 않는다 ---
+
+    def test_unverified_new_branch_not_created(self, executor, tmp_project, monkeypatch, capsys):
+        self._write_json(tmp_project, self._spec(build_status="unverified"))
+        g = TestStartOnRunBranch._repo(tmp_project, monkeypatch)
+        assert TestStartOnRunBranch._run(executor) == 1
+        out = capsys.readouterr().out
+        assert f"ERROR: {self.NAME} 빌드 커맨드를 쓸 수 없다" in out and "Branch:" not in out
+        assert g("branch", "--list", TestStartOnRunBranch.BRANCH) == ""
+        assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == "main"

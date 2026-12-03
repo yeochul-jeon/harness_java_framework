@@ -32,7 +32,61 @@ fi
 # state: 0 = 절 찾는 중, 1 = 절 안, 2 = 블록 안, 3 = 블록 닫힘
 compile_cmd=
 state=0
-if [ -f ./CLAUDE.md ]; then
+# 커맨드 데이터 파일 `.claude/harness.json` 이 있으면 그 파일의 commands.compile 만 쓴다. 쓸 수 없는 파일이어도
+# CLAUDE.md 의 컴파일 줄이나 고정 커맨드로 넘어가지 않는다(설정 오류가 가려지지 않게 경고 후 통과).
+# compile_status 키가 없으면 verified 로 본다. 값이 하나가 아닌 파일(빈 파일, 값 뒤가 잘린 파일)은 읽기 실패로 본다.
+# 공백뿐인지는 jq 정규식 없이 본다(공백·탭·LF·CR).
+# 커맨드는 한 줄이다. 공백뿐이 아닌 값에 줄바꿈(LF·CR)이 있으면 쓰지 않는다.
+harness=
+if [ -e ./.claude/harness.json ]; then
+  harness=1
+  if ! kind=$(jq -rs '
+    if length != 1 then "unreadable"
+    else .[0]
+      | if type != "object" then "notobject"
+        else (.commands | if type == "object" then .compile else null end) as $c
+          | if ($c | type) != "string" or ($c | explode | all(.[]; . == 32 or . == 9 or . == 10 or . == 13)) then "nocompile"
+            elif ($c | explode | any(.[]; . == 10 or . == 13)) then "newline"
+            elif has("compile_status") | not then "run:" + $c
+            elif .compile_status == "verified" then "run:" + $c
+            elif .compile_status == "unverified" then "unverified"
+            else "badstatus"
+            end
+        end
+    end' ./.claude/harness.json 2>/dev/null); then
+    kind=unreadable
+  fi
+  case $kind in
+    run:*)
+      compile_cmd=${kind#run:}
+      ;;
+    unverified)
+      echo 'compile-gate: .claude/harness.json 의 compile_status 가 unverified 라 컴파일을 검사하지 않았습니다(통과).' >&2
+      exit 1
+      ;;
+    notobject)
+      echo 'compile-gate: .claude/harness.json 의 최상위가 객체가 아니라 컴파일을 검사하지 못했습니다(통과).' >&2
+      exit 1
+      ;;
+    nocompile)
+      echo 'compile-gate: .claude/harness.json 의 commands.compile 이 없거나 문자열이 아니거나 공백뿐이라 컴파일을 검사하지 못했습니다(통과).' >&2
+      exit 1
+      ;;
+    newline)
+      echo 'compile-gate: .claude/harness.json 의 commands.compile 에 줄바꿈이 있어 컴파일을 검사하지 못했습니다(통과).' >&2
+      exit 1
+      ;;
+    badstatus)
+      echo 'compile-gate: .claude/harness.json 의 compile_status 가 verified·unverified 가 아니라 컴파일을 검사하지 못했습니다(통과).' >&2
+      exit 1
+      ;;
+    *)
+      echo 'compile-gate: .claude/harness.json 을 JSON 값 하나로 읽지 못해 컴파일을 검사하지 못했습니다(통과).' >&2
+      exit 1
+      ;;
+  esac
+fi
+if [ -z "$harness" ] && [ -f ./CLAUDE.md ]; then
   cr=$(printf '\r')
   n=0
   fourth=
