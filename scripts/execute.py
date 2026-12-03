@@ -71,6 +71,8 @@ class StepExecutor:
     BUILD_TAIL_LINES = 40
     DRAIN_TIMEOUT = 10
     BUILD_TIMEOUT_HEAD = "AC 빌드 시간 초과"
+    CHECK_TIMEOUT = 1800
+    CHECK_TIMEOUT_HEAD = "AC 검사 시간 초과"
     SESSION_TIMEOUT = 1800
     SESSION_TIMEOUT_HEAD = "세션 시간 초과"
     NO_CHANGE_HEAD = "[변경 없이 실패 — 재시도하지 않음]"
@@ -117,6 +119,7 @@ class StepExecutor:
         self._session_branch = self._UNCHECKED  # 세션 직전 브랜치 — 세션이 브랜치를 바꿨으면 출력을 저장하지 않는다.
         self._allowed_tools = list(self.DEFAULT_ALLOWED_TOOLS)  # run() 이 checkout 뒤 phase 값을 더해 다시 정한다.
         self._build_runs_tests = True  # 빌드 커맨드 로더가 「테스트를 돌리지 않는 빌드」로 판정하면 False — 리포트 대조를 건너뛴다.
+        self._check_cmd = None  # .claude/harness.json 의 commands.check — 키가 있을 때만 빌드 커맨드 로더가 정한다.
 
         if not self._phase_dir.is_dir():
             print(f"ERROR: {self._phase_dir} not found")
@@ -896,6 +899,25 @@ class StepExecutor:
             stop(f"placeholder 그대로다: {build}")
         if status == "unverified":
             stop(f"build_status 가 `unverified` 다: {build}")
+
+        if "check" in commands:
+            # 선택 키 — 있으면 빌드 값과 같은 규칙. null 도 「있는 키」라 멈춘다.
+            def stop_check(reason: str):
+                print(f"  ERROR: {self.SPEC_FILE} 검사 커맨드를 쓸 수 없다 — {reason}")
+                print(f"  /bootstrap 을 먼저 실행하라.")
+                sys.exit(1)
+
+            check = commands["check"]
+            if not isinstance(check, str) or not check.strip():
+                stop_check(f"commands.check 가 비어 있지 않은 문자열이 아니다: {json.dumps(check, ensure_ascii=False)}")
+            if "\n" in check or "\r" in check:
+                stop_check(f"commands.check 에 줄바꿈이 있다 — 커맨드는 한 줄로 적는다: {json.dumps(check, ensure_ascii=False)}")
+            if check.lstrip().startswith("#"):
+                stop_check(f"커맨드 없이 주석만 있다: {check}")
+            if re.search(r"\{[가-힣 ]+\}", check):
+                stop_check(f"placeholder 그대로다: {check}")
+            self._check_cmd = check
+
         if status == "no-tests":
             print(f"  WARN: {self.SPEC_FILE} 의 build_status 가 `no-tests` 다 — AC 빌드는 테스트를 돌리지 않는다: {build}")
             self._build_runs_tests = False
@@ -966,8 +988,12 @@ class StepExecutor:
             f"당신은 {self._project} 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\n"
             # 실행기가 무엇으로 다시 검증하는지 알린다 — 프로젝트 규칙 전문이 길어도 묻히지 않게 그보다 앞에 둔다.
             f"이 step이 \"completed\"로 끝나면 실행기가 이 커맨드를 프로젝트 루트에서 다시 돌려 통과해야 완료로 확정한다: "
-            f"`{self._build_cmd}`\n\n"
-            f"{guardrails}\n\n---\n\n"
+            f"`{self._build_cmd}`\n"
+            # 세션이 「직접 돌려야 하는 필수 검증」으로 읽어 권한 거부 때 blocked 를 적지 않게, 실행기가 돌린다고 밝힌다.
+            + (f"빌드가 통과하면 실행기가 이 검사 커맨드도 돌리고, exit 0 이어야 완료로 확정한다(실행기가 하는 일이다 — "
+               f"이 세션이 직접 돌릴 의무는 없고, \"blocked\" 판정은 step 파일 기준 그대로다): `{self._check_cmd}`\n"
+               if self._check_cmd is not None else "")
+            + f"\n{guardrails}\n\n---\n\n"
             f"{step_context}{retry_section}"
             f"## 작업 규칙\n\n"
             f"1. 이전 step에서 작성된 코드를 확인하고 일관성을 유지하라.\n"
@@ -1105,6 +1131,37 @@ class StepExecutor:
                 return None
         tail = "\n".join(out.splitlines()[-self.BUILD_TAIL_LINES:])
         return f"{head}: {self._build_cmd}\n{tail}"
+
+    def _run_check(self) -> Optional[str]:
+        """검사 명령을 빌드와 같은 방법으로 돌린다. 통과면 None, 실패·시간 초과면 다음 시도에 넘길 에러 문구."""
+        print(f"  AC 검사: {self._check_cmd}")
+        proc = subprocess.Popen(
+            self._check_cmd, shell=True, cwd=self._root, start_new_session=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        try:
+            out, _ = proc.communicate(timeout=self.CHECK_TIMEOUT)
+            head = f"AC 검사 실패(exit {proc.returncode})"
+        except subprocess.TimeoutExpired:
+            self._kill_group(proc)
+            head = f"{self.CHECK_TIMEOUT_HEAD}({self.CHECK_TIMEOUT}초)"
+            try:
+                out, _ = proc.communicate(timeout=self.DRAIN_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.stdout.close()
+                proc.wait()
+                out = ""
+                head += f" — 출력 회수 {self.DRAIN_TIMEOUT}초 초과, 그룹 밖 프로세스가 파이프를 쥐고 있다"
+        except BaseException:
+            self._kill_group(proc)
+            proc.wait()
+            raise
+        else:
+            if proc.returncode == 0:
+                return None
+        tail = "\n".join(out.splitlines()[-self.BUILD_TAIL_LINES:])
+        return f"{head}: {self._check_cmd}\n{tail}"
 
     @staticmethod
     def _kill_group(proc: subprocess.Popen):
@@ -1305,6 +1362,9 @@ class StepExecutor:
                         except Exception as e:
                             # 관찰용 검사와 같다 — 대조 코드가 고장 나서 step 을 막지 않게 WARN 으로 남기고 통과로 둔다.
                             print(f"  WARN: 테스트 리포트 확인 중 예외 — {type(e).__name__}: {e}")
+                if build_err is None and self._check_cmd is not None:
+                    # 검사 명령은 판정이다 — 위 try 밖에 두어 예외를 WARN 으로 삼키지 않는다. 실패는 빌드 실패와 같은 길.
+                    build_err = self._run_check()
                 if build_err is not None:
                     # 빌드가 통과하지 않은 세션의 요약은 다음 시도·다음 step 에 넘기지 않는다.
                     for s in index["steps"]:
@@ -1348,11 +1408,11 @@ class StepExecutor:
                 "Step did not update status",
             )
 
-            # 빌드 시간 초과는 코드보다 환경(JAVA_HOME·네트워크 등) 탓일 때가 많아 재시도해도 같다 — 그 자리에서 끝낸다.
+            # 빌드 시간 초과는 코드보다 환경(JAVA_HOME·네트워크 등) 탓일 때가 많아 재시도해도 같다 — 그 자리에서 끝낸다. 검사 명령 시간 초과도 같다.
             # 세션 시간 초과도 같다 — 재시도하면 최악 MAX_RETRIES × SESSION_TIMEOUT 을 기다린다.
             # 세션 커밋도 재시도하지 않는다 — 커밋은 이미 이력에 있고, 재시도는 그 위에 쌓는다.
             timed_out = session_err is not None or (
-                build_err is not None and build_err.startswith(self.BUILD_TIMEOUT_HEAD))
+                build_err is not None and build_err.startswith((self.BUILD_TIMEOUT_HEAD, self.CHECK_TIMEOUT_HEAD)))
 
             # 세션이 정상 종료(exit 0)하고 아무것도 바꾸지 않은 채 실패했으면 같은 지시로 다시 돌려도 같다 — 사람에게 넘긴다.
             # 빌드 실패는 재시도한다(빌드 오류가 다음 세션에 새로 전달된다). exit code 가 0 이 아니거나 없어도 재시도한다(일시 장애일 수 있다).

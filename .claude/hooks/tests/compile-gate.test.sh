@@ -611,6 +611,7 @@ if hj_proj za <<'EOF'
     "run": "echo run >./run.called",
     "build": "echo build >./build.called",
     "test": "echo test >./test.called",
+    "check": "echo check >./check.called",
     "compile": "echo 'HJ-OUT'; echo ok >./hj.called"
   },
   "build_status": "no-tests",
@@ -630,6 +631,7 @@ then
   not_called za "$d/run.called" 'commands.run'
   not_called za "$d/build.called" 'commands.build'
   not_called za "$d/test.called" 'commands.test'
+  not_called za "$d/check.called" 'commands.check'
 else
   ng 'za 시험 준비 실패'
 fi

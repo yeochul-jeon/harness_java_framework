@@ -4515,3 +4515,437 @@ class TestReportWarningsCommitted:
         assert executor._execute_single_step(STEP2, "") is True
         assert len(calls) == 2
         assert "재시도하지 않았다" not in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 검사 명령: .claude/harness.json 의 선택 키 commands.check — 빌드·리포트 대조를 지난 뒤 시도마다 한 번 돌린다
+# ---------------------------------------------------------------------------
+
+CHECK_ITEM = ('빌드가 통과하면 실행기가 이 검사 커맨드도 돌리고, exit 0 이어야 완료로 확정한다(실행기가 하는 일이다 — '
+              '이 세션이 직접 돌릴 의무는 없고, "blocked" 판정은 step 파일 기준 그대로다): ')
+
+
+def _spec_with_check(check, build="./gradlew build", **extra):
+    d = TestHarnessJsonBuildCommand._spec(build=build, **extra)
+    d["commands"]["check"] = check
+    return d
+
+
+class TestLoadCheckCommand:
+    """commands.check 는 키가 있을 때만 읽고, commands.build 와 같은 규칙을 통과하지 못하면 시작 때 멈춘다."""
+
+    NAME = ".claude/harness.json"
+
+    def _exits(self, executor, capsys):
+        with pytest.raises(SystemExit) as e:
+            executor._load_build_command()
+        assert e.value.code == 1
+        return capsys.readouterr().out
+
+    def test_default_is_none(self, executor):
+        # run() 없이 머리말·step 을 부르는 기존 시험이 그대로 돈다.
+        assert executor._check_cmd is None
+
+    def test_key_absent_no_check(self, executor, tmp_project, capsys):
+        TestHarnessJsonBuildCommand._write_json(tmp_project, TestHarnessJsonBuildCommand._spec())
+        assert executor._load_build_command() == "./gradlew build"
+        assert executor._check_cmd is None
+        assert capsys.readouterr().out == ""
+
+    def test_file_absent_no_check(self, executor, tmp_project, capsys):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))
+        assert executor._load_build_command() == FILLED[1]
+        assert executor._check_cmd is None
+        assert capsys.readouterr().out == ""
+
+    def test_value_read_as_is(self, executor, tmp_project, capsys):
+        TestHarnessJsonBuildCommand._write_json(tmp_project, _spec_with_check("./gradlew spotlessCheck  # 형식 검사"))
+        assert executor._load_build_command() == "./gradlew build"
+        assert executor._check_cmd == "./gradlew spotlessCheck  # 형식 검사"
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("check,reason", [
+        (None, "commands.check 가 비어 있지 않은 문자열이 아니다: null"),
+        (1, "commands.check 가 비어 있지 않은 문자열이 아니다: 1"),
+        ("", 'commands.check 가 비어 있지 않은 문자열이 아니다: ""'),
+        ("   ", 'commands.check 가 비어 있지 않은 문자열이 아니다: "   "'),
+        ("./gradlew check\n./gradlew x", 'commands.check 에 줄바꿈이 있다 — 커맨드는 한 줄로 적는다: "./gradlew check\\n./gradlew x"'),
+        ("./gradlew check\r", 'commands.check 에 줄바꿈이 있다 — 커맨드는 한 줄로 적는다: "./gradlew check\\r"'),
+        ("   # ./gradlew check", "커맨드 없이 주석만 있다:    # ./gradlew check"),
+        ("./gradlew {검사 태스크} --info", "placeholder 그대로다: ./gradlew {검사 태스크} --info"),
+    ], ids=["null", "number", "empty", "blank", "lf", "cr", "comment", "placeholder"])
+    def test_bad_value_exits(self, executor, tmp_project, capsys, check, reason):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))  # 옛 블록이 정상이어도 넘어가지 않는다
+        TestHarnessJsonBuildCommand._write_json(tmp_project, _spec_with_check(check))
+        out = self._exits(executor, capsys)
+        assert out == f"  ERROR: {self.NAME} 검사 커맨드를 쓸 수 없다 — {reason}\n  /bootstrap 을 먼저 실행하라.\n"
+
+    def test_build_checked_first(self, executor, tmp_project, capsys):
+        TestHarnessJsonBuildCommand._write_json(tmp_project, _spec_with_check(None, build="{빌드}"))
+        out = self._exits(executor, capsys)
+        assert f"ERROR: {self.NAME} 빌드 커맨드를 쓸 수 없다 — placeholder 그대로다: {{빌드}}" in out
+        assert "검사 커맨드" not in out
+
+    def test_bad_value_new_branch_not_created(self, executor, tmp_project, monkeypatch, capsys):
+        TestHarnessJsonBuildCommand._write_json(tmp_project, _spec_with_check(""))
+        g = TestStartOnRunBranch._repo(tmp_project, monkeypatch)
+        assert TestStartOnRunBranch._run(executor) == 1
+        out = capsys.readouterr().out
+        assert f"ERROR: {self.NAME} 검사 커맨드를 쓸 수 없다" in out and "Branch:" not in out
+        assert g("branch", "--list", TestStartOnRunBranch.BRANCH) == ""
+        assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+
+
+class TestCheckCommandInPrompt:
+    """검사 명령이 있을 때만 빌드 커맨드 문장 바로 다음 줄에 한 문장을 잇는다. 없으면 머리말은 그대로다."""
+
+    BUILD_LINE = TestBuildCommandInPrompt.ITEM + "`./gradlew build`\n"
+
+    def test_absent_adds_nothing(self, executor):
+        pre = executor._build_preamble("", "")
+        assert "검사 커맨드" not in pre
+        assert pre.count(self.BUILD_LINE + "\n") == 1
+
+    def test_present_follows_build_line_once(self, executor):
+        without = executor._build_preamble("G", "", prev_error="E")
+        executor._check_cmd = "./gradlew spotlessCheck  # 형식"
+        line = CHECK_ITEM + "`./gradlew spotlessCheck  # 형식`\n"
+        pre = executor._build_preamble("G", "", prev_error="E")
+        assert pre.count(CHECK_ITEM) == 1
+        assert pre.count(self.BUILD_LINE + line + "\n") == 1
+        assert pre.replace(line, "", 1) == without  # 문장 하나 말고는 같다
+
+
+class TestRunCheck:
+    """검사 명령은 빌드와 같은 방법으로 돈다(셸·루트·새 그룹·출력 합침·끝 줄). 머리말과 시간 제한은 따로다."""
+
+    def test_pass_returns_none_and_prints(self, executor, tmp_project, capsys):
+        (tmp_project / "root-marker").write_text("")
+        executor._check_cmd = "test -f root-marker && touch checked"
+        assert executor._run_check() is None
+        assert (tmp_project / "checked").exists()
+        assert capsys.readouterr().out == "  AC 검사: test -f root-marker && touch checked\n"
+
+    def test_fail_returns_exit_code_and_tail(self, executor):
+        executor._check_cmd = "for i in $(seq 1 100); do echo line$i; done; echo err >&2; exit 3"
+        err = executor._run_check()
+        tail = "\n".join([f"line{i}" for i in range(62, 101)] + ["err"])
+        assert err == f"AC 검사 실패(exit 3): {executor._check_cmd}\n{tail}"
+
+    def test_timeout_kills_child_processes(self, executor, tmp_project):
+        executor._check_cmd = "sleep 20 & echo $! > child.pid; wait"
+        pid = None
+        try:
+            with patch.object(ex.StepExecutor, "CHECK_TIMEOUT", 3), patch.object(ex.StepExecutor, "BUILD_TIMEOUT", 60):
+                err = executor._run_check()
+            pid = int((tmp_project / "child.pid").read_text())
+            assert err.startswith(f"AC 검사 시간 초과(3초): {executor._check_cmd}\n")
+            assert _wait_until(lambda: not _pid_alive(pid)), f"자식 {pid} 가 남았다"
+        finally:
+            pid = pid or _read_pid(tmp_project / "child.pid")
+            if pid:
+                _kill_quietly(pid)
+
+    def test_drain_after_timeout_is_bounded(self, executor, tmp_project):
+        executor._check_cmd = (
+            f"{sys.executable} -c \"import os,time; os.setsid(); "
+            f"open('escaped.pid','w').write(str(os.getpid())); time.sleep(15)\" & wait"
+        )
+        pid = None
+        try:
+            t0 = time.monotonic()
+            with patch.object(ex.StepExecutor, "CHECK_TIMEOUT", 3), \
+                 patch.object(ex.StepExecutor, "DRAIN_TIMEOUT", 0.5):
+                err = executor._run_check()
+            elapsed = time.monotonic() - t0
+            pid = int((tmp_project / "escaped.pid").read_text())
+            assert elapsed < 10, f"{elapsed:.1f}초 걸렸다"
+            assert err.startswith("AC 검사 시간 초과(3초) — 출력 회수 0.5초 초과, 그룹 밖 프로세스가 파이프를 쥐고 있다: ")
+        finally:
+            pid = pid or _read_pid(tmp_project / "escaped.pid")
+            if pid:
+                _kill_quietly(pid)
+
+    def test_interrupt_kills_child_processes(self, tmp_path):
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import execute as ex\n"
+            "e = ex.StepExecutor.__new__(ex.StepExecutor)\n"
+            "e._root = sys.argv[2]; e._check_cmd = 'sleep 20 & echo $! > child.pid; wait'\n"
+            "e._run_check()\n"
+        )
+        p = subprocess.Popen(
+            [sys.executable, "-c", code, str(Path(ex.__file__).parent), str(tmp_path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        pid_file = tmp_path / "child.pid"
+        pid = None
+        try:
+            assert _wait_until(lambda: pid_file.exists() and pid_file.read_text().strip()), "검사가 시작되지 않았다"
+            pid = int(pid_file.read_text())
+            p.send_signal(signal.SIGINT)
+            p.wait(timeout=10)
+            assert _wait_until(lambda: not _pid_alive(pid)), f"자식 {pid} 가 남았다"
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            pid = pid or _read_pid(pid_file)
+            if pid:
+                _kill_quietly(pid)
+
+
+class TestCheckCommandInStep:
+    """세션이 completed 를 적고 빌드·리포트 대조를 지난 시도마다 한 번 돈다. 실패는 빌드 실패와 같은 길, 시간 초과는 재시도 없이 error."""
+
+    LOG = "echo ran >> check.log"
+
+    @pytest.fixture
+    def run(self, executor):
+        executor._commit_step = MagicMock()
+        executor._commit_state = MagicMock()
+        executor._build_cmd = "true"
+
+        def go(check, actions=(lambda root: None,), step_text="# Step 2: UI\n\nUI를 구현하세요.", **extra):
+            executor._check_cmd = check
+            (executor._phase_dir / "step2.md").write_text(step_text)
+            extra.setdefault("summary", "UI")
+            return _session_acts(executor, list(actions), "completed", **extra)
+        return go
+
+    @staticmethod
+    def _runs(executor):
+        p = Path(executor._root) / "check.log"
+        return len(p.read_text().splitlines()) if p.exists() else 0
+
+    def test_pass_completes_and_commits(self, executor, run, capsys):
+        calls = run(self.LOG)
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1 and self._runs(executor) == 1
+        out = capsys.readouterr().out
+        assert out.index("  AC 빌드: true\n") < out.index(f"  AC 검사: {self.LOG}\n") < out.index("✓ Step 2")
+        s = _step2_now(executor)
+        assert s["status"] == "completed" and s["summary"] == "UI"
+        executor._commit_step.assert_called_once()
+        assert calls[0].count(CHECK_ITEM + f"`{self.LOG}`\n") == 1
+
+    def test_absent_prints_nothing(self, executor, run, capsys):
+        calls = run(None)
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1
+        assert "AC 검사" not in capsys.readouterr().out
+
+    def test_failure_every_attempt_marks_error(self, executor, run):
+        seen = []
+        check = f"{self.LOG}; echo CHECK-BOOM; exit 3"
+        calls = run(check, error_message="세션 메모")
+        inner = executor._invoke_claude
+
+        def recording(step, preamble):
+            seen.append(_step2_now(executor).get("summary"))
+            return inner(step, preamble)
+
+        executor._invoke_claude = recording
+        assert _run_step(executor) == 1
+        err = f"AC 검사 실패(exit 3): {check}\nCHECK-BOOM"
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES and self._runs(executor) == ex.StepExecutor.MAX_RETRIES
+        assert all(err in c for c in calls[1:])  # 다음 시도의 「이전 시도 실패」 칸
+        assert seen == [None] * ex.StepExecutor.MAX_RETRIES  # 검사가 실패한 세션의 요약은 넘기지 않는다
+        s = _step2_now(executor)
+        assert s["status"] == "error"
+        assert s["error_message"] == f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] {err}"
+        assert "summary" not in s
+        assert executor._commit_step.call_count == 0
+        assert executor._commit_state.call_count == 1
+
+    def test_failure_then_pass(self, executor, run, capsys):
+        check = "test -f m || { touch m; echo CHECK-BOOM; exit 1; }"
+        calls = run(check)
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2
+        err = f"AC 검사 실패(exit 1): {check}\nCHECK-BOOM"
+        assert err in calls[1]
+        assert f"↻ Step 2: retry 1/{ex.StepExecutor.MAX_RETRIES} — {err}" in capsys.readouterr().out
+        executor._commit_step.assert_called_once()
+
+    def test_timeout_first_attempt_no_retry(self, executor, run):
+        calls = run("sleep 20")
+        with patch.object(ex.StepExecutor, "CHECK_TIMEOUT", 1):
+            assert _run_step(executor) == 1
+        assert len(calls) == 1
+        s = _step2_now(executor)
+        assert s["status"] == "error"
+        assert s["error_message"].startswith("AC 검사 시간 초과(1초): sleep 20\n")
+        assert "summary" not in s
+        assert executor._commit_step.call_count == 0
+        assert executor._commit_state.call_count == 1
+
+    def test_timeout_after_failure_ends_there(self, executor, run):
+        check = "test -f m || { touch m; exit 1; }; sleep 20"
+        calls = run(check)
+        with patch.object(ex.StepExecutor, "CHECK_TIMEOUT", 1):
+            assert _run_step(executor) == 1
+        assert len(calls) == 2
+        assert _step2_now(executor)["error_message"].startswith(f"AC 검사 시간 초과(1초): {check}\n")
+
+    def test_not_run_when_build_fails(self, executor, run):
+        calls = run(self.LOG)
+        executor._build_cmd = "exit 1"
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        assert self._runs(executor) == 0
+
+    def test_once_per_passing_attempt(self, executor, run):
+        calls = run(self.LOG)
+        executor._build_cmd = "test -f b || { touch b; exit 1; }"
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2 and self._runs(executor) == 1
+
+    def test_not_run_when_session_not_completed(self, executor, run):
+        run(self.LOG)
+        _session_acts(executor, [lambda root: None], "error", error_message="세션 실패")
+        assert _run_step(executor) == 1
+        assert self._runs(executor) == 0
+
+    def test_not_run_when_report_fails(self, executor, run):
+        calls = run(self.LOG, [TestReportCheckInStep._gradle("failure")], step_text=_ac_md("OrderTest#a"))
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        assert self._runs(executor) == 0
+        assert _step2_now(executor)["error_message"].endswith(TestReportCheckInStep.FAIL)
+
+    def test_runs_on_report_warning_attempt(self, executor, run):
+        run(self.LOG, step_text=_ac_md("OrderTest#a"))
+        assert executor._execute_single_step(STEP2, "") is True
+        assert self._runs(executor) == 1
+        assert _step2_now(executor)["report_warnings"] == ["리포트에 없음: OrderTest#a"]
+
+    def test_failure_drops_report_warnings(self, executor, run, capsys):
+        run(f"{self.LOG}; exit 1", step_text=_ac_md("OrderTest#a"))
+        results = []
+        inner = executor._check_reports
+
+        def spy(*a):
+            results.append(inner(*a))
+            return results[-1]
+
+        executor._check_reports = spy
+        assert _run_step(executor) == 1
+        assert self._runs(executor) == ex.StepExecutor.MAX_RETRIES
+        # 검사가 실패한 시도마다 리포트 대조는 실제로 돌았고 경고를 돌려줬다(건너뛴 것이 아니다).
+        assert results == [(None, ["리포트에 없음: OrderTest#a"])] * ex.StepExecutor.MAX_RETRIES
+        assert "report_warnings" not in _step2_now(executor)
+        out = capsys.readouterr().out
+        assert "테스트 리포트 대조 경고" not in out and "테스트 리포트 대조 건너뜀" not in out
+
+    def test_failure_without_tree_change_is_retried(self, executor, run, git_repo, capsys):
+        # 세션이 exit 0 으로 끝나고 phases/ 밖을 바꾸지 않았어도 검사 실패는 「변경 없는 실패」가 아니다 — 재시도한다.
+        check = f"{self.LOG}; echo CHECK-BOOM; exit 1"
+        calls = run(check, [_ok()])
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES and self._runs(executor) == ex.StepExecutor.MAX_RETRIES
+        s = _step2_now(executor)
+        assert s["status"] == "error"
+        assert s["error_message"] == f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] AC 검사 실패(exit 1): {check}\nCHECK-BOOM"
+        assert NO_CHANGE not in s["error_message"]
+        assert "재시도하지 않았다" not in capsys.readouterr().out
+
+    def test_runs_when_build_has_no_tests(self, executor, run, tmp_project, capsys):
+        TestHarnessJsonBuildCommand._write_json(tmp_project, _spec_with_check(self.LOG, build="true", build_status="no-tests"))
+        executor._build_cmd = executor._load_build_command()
+        calls = _session_acts(executor, [lambda root: None], "completed", summary="UI")
+        (executor._phase_dir / "step2.md").write_text(_ac_md("OrderTest#a"))
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1 and self._runs(executor) == 1
+        out = capsys.readouterr().out
+        assert "테스트 리포트 대조 건너뜀" in out and f"  AC 검사: {self.LOG}\n" in out
+
+    def test_crash_in_check_is_not_swallowed(self, executor, run):
+        # 리포트 대조의 「예외 → WARN 후 통과」 블록 밖이다 — 검사 명령은 판정이다.
+        run(self.LOG, [TestReportCheckInStep._gradle()], step_text=_ac_md("OrderTest#a"))
+
+        def boom():
+            raise OSError("검사 중 중단")
+
+        executor._run_check = boom
+        with pytest.raises(OSError):
+            executor._execute_single_step(STEP2, "")
+        assert _step2_now(executor)["status"] == "pending"
+        executor._commit_step.assert_not_called()
+
+
+class TestCheckWritesGradleReport:
+    """검사 명령이 build/test-results/<다른 폴더>/ 에 리포트를 쓰고 실패한 뒤, 같은 step 의 다음 시도 리포트 대조가 어떻게 되는지.
+
+    관찰한 동작을 그대로 적는다(고치지 않는다 — 알려진 한계). Gradle 기준 시각이 step 첫 시도 직전이라
+    검사 명령이 쓴 파일도 다음 시도에서 읽힌다. 검사 명령은 첫 실행에서만 XML 을 쓰고 exit 1, 그 뒤로는 exit 0.
+    ac: 세션(=AC 빌드의 테스트)이 시도마다 build/test-results/test/ 에 쓰는 같은 표기의 기록 — pass 는 매번 통과,
+    none 은 쓰지 않음, pass-then-fail 은 첫 시도 통과·그 뒤 실패.
+    """
+
+    SCRIPT = textwrap.dedent("""\
+        import os, sys, time
+        from pathlib import Path
+        with open("check.log", "a") as f:
+            f.write("ran\\n")
+        if Path("check.done").exists():
+            sys.exit(0)
+        Path("check.done").write_text("")
+        p = Path("build/test-results/check/TEST-app.OrderTest.xml")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(Path("check-src.txt").read_text())
+        t = time.time_ns()
+        os.utime(p, ns=(t, t))
+        sys.exit(1)
+    """)
+
+    BOTH = ["여러 곳에서 찾음: OrderTest#a (build/test-results/check, build/test-results/test)"]
+
+    @pytest.mark.parametrize("ac,check_kind,calls_n,runs_n,outcome", [
+        ("pass", None, 2, 2, ("completed", BOTH)),
+        ("pass", "failure", 2, 2, ("completed", BOTH)),
+        ("none", None, 2, 2, ("completed", None)),
+        ("none", "failure", 3, 1,
+         ("error", "AC 테스트 리포트 실패: OrderTest#a (failure, build/test-results/check/TEST-app.OrderTest.xml)")),
+        ("pass-then-fail", None, 2, 2, ("completed", BOTH)),
+    ], ids=["ac-pass+check-pass", "ac-pass+check-fail", "no-ac+check-pass", "no-ac+check-fail",
+            "ac-fails-later+check-pass"])
+    def test_next_attempt(self, executor, tmp_project, ac, check_kind, calls_n, runs_n, outcome):
+        executor._commit_step = MagicMock()
+        executor._commit_state = MagicMock()
+        executor._build_cmd = "true"
+        (tmp_project / "check.py").write_text(self.SCRIPT)
+        (tmp_project / "check-src.txt").write_text(_junit(("app.OrderTest", "a()", check_kind)))
+        executor._check_cmd = f"'{sys.executable}' check.py"
+        (executor._phase_dir / "step2.md").write_text(_ac_md("OrderTest#a"))
+        gradle = TestReportCheckInStep._gradle
+        acts = {"pass": [gradle()], "none": [lambda root: None], "pass-then-fail": [gradle(), gradle("failure")]}[ac]
+        calls = _session_acts(executor, acts, "completed", summary="UI")
+        status, detail = outcome
+        if status == "completed":
+            assert executor._execute_single_step(STEP2, "") is True
+            s = _step2_now(executor)
+            assert s.get("report_warnings") == detail
+        else:
+            assert _run_step(executor) == 1
+            s = _step2_now(executor)
+            assert s["error_message"] == f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] {detail}"
+        assert s["status"] == status
+        assert len(calls) == calls_n
+        assert len((tmp_project / "check.log").read_text().splitlines()) == runs_n
+        assert "AC 검사 실패(exit 1)" in calls[1]
+
+
+class TestCheckChangesCommitted:
+    """검사 명령이 exit 0 이고 작업 트리를 바꿨으면 그 변경도 step 커밋에 들어간다(막지 않는다)."""
+
+    def test_check_output_in_step_commit(self, executor, git_repo, tmp_project):
+        _seed(git_repo, tmp_project, {".gitignore": "build/\ntarget/\n", A_SRC: "class A {}\n"})
+        executor._build_cmd = "true"
+        executor._check_cmd = "echo formatted > formatted.txt"
+        _session_acts(executor, [lambda root: _write(root, A_SRC, "class A { int x; }\n")], "completed", summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        subjects = git_repo("log", "--format=%s").splitlines()
+        assert SUCCESS_MSG in subjects
+        sha = git_repo("log", "--format=%H", "--grep", SUCCESS_MSG, "--fixed-strings", "-n", "1").strip()
+        files = git_repo("show", "--name-only", "--format=", sha).split()
+        assert "formatted.txt" in files and A_SRC in files
