@@ -33,7 +33,7 @@
 
 - **빌드**: step 완료 시 AC로 실행하는 전체 검증 커맨드.
 - **컴파일**: 테스트를 돌리지 않는 가벼운 검증 커맨드. 작업 중 빠르게 확인할 때 쓴다.
-  Stop hook은 이 줄을 읽지 않는다 — `gradlew`가 있으면 `sh ./gradlew -q compileJava compileTestJava`,
-  없고 `mvnw`가 있으면 `sh ./mvnw -q test-compile`을 돌리고, 둘 다 없으면 검사하지 않는다.
+  Stop hook이 이 줄을 읽어 돌린다. 줄이 placeholder거나 비어 있으면 `gradlew`가 있을 때 `sh ./gradlew -q compileJava compileTestJava`,
+  없고 `mvnw`가 있을 때 `sh ./mvnw -q test-compile`을 돌리고, 둘 다 없으면 검사하지 않는다.
 
 @.claude/ratchet.md
