@@ -3767,3 +3767,751 @@ class TestHarnessJsonBuildCommand:
         assert f"ERROR: {self.NAME} 빌드 커맨드를 쓸 수 없다" in out and "Branch:" not in out
         assert g("branch", "--list", TestStartOnRunBranch.BRANCH) == ""
         assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == "main"
+
+
+# ---------------------------------------------------------------------------
+# 테스트 리포트 대조: AC 칸의 `- 테스트 통과:` 줄을 JUnit XML 리포트에서 찾는다
+# ---------------------------------------------------------------------------
+
+GRADLE_DIR = "build/test-results/test"
+MAVEN_DIR = "target/surefire-reports"
+STEP2 = {"step": 2, "name": "ui"}
+
+
+def _ac_md(*marks, extra=""):
+    """step 파일. marks 는 AC 칸의 `- 테스트 통과:` 표기, extra 는 그 뒤에 덧붙일 AC 칸 본문."""
+    lines = "".join(f"- 테스트 통과: `{m}`\n" for m in marks)
+    return ("# Step 2: UI\n\n## 작업\n\nUI를 구현하세요.\n\n## Acceptance Criteria\n\n```bash\n./gradlew build\n```\n\n"
+            f"{lines}{extra}\n## 멈출 조건\n\n- 없음\n")
+
+
+def _junit(*cases, root="testsuite"):
+    """손으로 쓴 JUnit XML. cases 는 (classname, name, kind) — kind 는 None·failure·error·skipped."""
+    rows = []
+    for cn, name, kind in cases:
+        child = f'<{kind} message="MSG-SECRET">TRACE-SECRET</{kind}>' if kind else ""
+        rows.append(f'  <testcase classname="{cn}" name="{name}">{child}</testcase>\n')
+    suite = f'<testsuite name="s" tests="{len(cases)}">\n' + "".join(rows) + "</testsuite>\n"
+    if root == "testsuites":
+        suite = f"<testsuites>\n{suite}</testsuites>\n"
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + suite
+
+
+def _report(root, rel, text, mtime_ns=None):
+    """리포트 파일을 쓰고 수정 시각을 찍는다(기본: 지금). 커널이 찍는 시각은 time.time_ns() 보다 이를 수 있어 직접 찍는다."""
+    p = Path(root) / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+    t = time.time_ns() if mtime_ns is None else mtime_ns
+    os.utime(p, ns=(t, t))
+    return p
+
+
+class TestReadTestMarks:
+    """AC 칸의 `- 테스트 통과:` 줄 읽기. 꼴이 아닌 줄은 WARN 한 번 찍고 그 줄만 뺀다."""
+
+    def test_valid_lines_in_order(self, capsys):
+        marks = ["OrderServiceTest#cancelRestoresStock", "com.example.order.OrderServiceTest",
+                 "Shapes$Inner#area", "주문테스트#취소하면_재고가_돌아온다", "$Gen_1#m$2"]
+        assert ex.StepExecutor._read_test_marks(_ac_md(*marks)) == marks
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("line", [
+        "- 테스트 통과: OrderTest",
+        "- 테스트 통과: `A` 와 `B`",
+        "- 테스트 통과: `A#`",
+        "- 테스트 통과: `#m`",
+        "- 테스트 통과: `1A`",
+        "- 테스트 통과: `A#b.c`",
+        "- 테스트 통과: `a..B`",
+        "- 테스트 통과: `A.`",
+        "- 테스트 통과: `A#b#c`",
+        "- 테스트 통과: `A B`",
+    ], ids=["no-backtick", "two-backticks", "empty-method", "no-class", "digit-start", "dotted-method",
+            "empty-segment", "trailing-dot", "two-hashes", "space"])
+    def test_unreadable_line_warns_once_and_is_dropped(self, capsys, line):
+        assert ex.StepExecutor._read_test_marks(_ac_md("A#b", extra=line + "\n")) == ["A#b"]
+        assert capsys.readouterr().out == f"  WARN: 테스트 표기를 읽을 수 없다 — {line}\n"
+
+    def test_no_heading_gives_nothing(self, capsys):
+        text = "# Step 2: UI\n\n- 테스트 통과: `A#b`\n- 테스트 통과: `깨진 줄`\n"
+        assert ex.StepExecutor._read_test_marks(text) == []
+        assert capsys.readouterr().out == ""
+
+    def test_heading_must_be_whole_line(self, capsys):
+        text = _ac_md("A#b").replace("## Acceptance Criteria", "## Acceptance Criteria (AC)")
+        assert ex.StepExecutor._read_test_marks(text) == []
+        assert capsys.readouterr().out == ""
+
+    def test_fenced_lines_are_skipped(self, capsys):
+        fake = "````markdown\n## Acceptance Criteria\n\n- 테스트 통과: `Fake1`\n````\n\n"
+        inner = "```text\n- 테스트 통과: `Fake2`\n- 테스트 통과: `깨진 줄`\n```\n"
+        text = "# Step\n\n" + fake + _ac_md("Real#a", extra=inner).split("\n", 1)[1]
+        assert ex.StepExecutor._read_test_marks(text) == ["Real#a"]
+        assert capsys.readouterr().out == ""
+
+    def test_only_lines_inside_the_section(self, capsys):
+        text = ("# Step\n\n## 준비\n\n- 테스트 통과: `Before`\n\n" + _ac_md("In#a").split("\n", 1)[1]
+                + "- 테스트 통과: `After`\n")
+        assert ex.StepExecutor._read_test_marks(text) == ["In#a"]
+        assert capsys.readouterr().out == ""
+
+    def test_indented_line_is_not_a_mark(self, capsys):
+        extra = "  - 테스트 통과: `Nested#x`\n- 보여야 하는 것:\n  - 테스트 통과: `깨진 줄`\n"
+        assert ex.StepExecutor._read_test_marks(_ac_md("A#b", extra=extra)) == ["A#b"]
+        assert capsys.readouterr().out == ""
+
+
+class TestCheckReports:
+    """리포트 파일 고르기·맞춤·판정(_check_reports). 돌려주는 값은 (실패 문구 또는 None, 경고 항목 목록)."""
+
+    FAIL_HEAD = "AC 테스트 리포트 실패: "
+
+    @pytest.fixture
+    def t(self):
+        return time.time_ns()
+
+    @staticmethod
+    def _check(executor, marks, gradle_after, maven_after=None):
+        return executor._check_reports(marks, gradle_after, gradle_after if maven_after is None else maven_after)
+
+    # --- 두 도구의 이름 꼴 ---
+
+    def test_gradle_name_with_parens(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml",
+                _junit(("app.OrderTest", "plainPasses()", None)), t + 10**9)
+        assert self._check(executor, ["OrderTest#plainPasses"], t) == (None, [])
+
+    def test_maven_plain_and_parameterized_names(self, executor, tmp_project, t):
+        _report(tmp_project, f"{MAVEN_DIR}/TEST-app.OrderTest.xml", _junit(
+            ("app.OrderTest", "plainPasses", None),
+            ("app.OrderTest", "parameterized(int)[1]", None),
+            ("app.OrderTest", "parameterized(int)[2]", "failure")), t + 10**9)
+        assert self._check(executor, ["OrderTest#plainPasses"], t) == (None, [])
+        assert self._check(executor, ["OrderTest#parameterized"], t) == (
+            self.FAIL_HEAD + f"OrderTest#parameterized (failure, {MAVEN_DIR}/TEST-app.OrderTest.xml)", [])
+
+    def test_testsuites_root(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-all.xml",
+                _junit(("app.OrderTest", "a()", "failure"), root="testsuites"), t + 10**9)
+        err, _ = self._check(executor, ["OrderTest#a"], t)
+        assert err == self.FAIL_HEAD + f"OrderTest#a (failure, {GRADLE_DIR}/TEST-all.xml)"
+
+    # --- classname 맞춤 ---
+
+    def test_simple_name_matches_last_segment(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.order.OrderTest.xml",
+                _junit(("app.order.OrderTest", "a()", None), ("app.XOrderTest", "a()", "failure")), t + 10**9)
+        assert self._check(executor, ["OrderTest#a"], t) == (None, [])
+        assert self._check(executor, ["app.order.OrderTest#a"], t) == (None, [])
+
+    def test_qualified_name_needs_whole_classname(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.order.OrderTest.xml",
+                _junit(("app.order.OrderTest", "a()", "failure")), t + 10**9)
+        assert self._check(executor, ["order.OrderTest#a"], t) == (None, ["리포트에 없음: order.OrderTest#a"])
+
+    def test_nested_class(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.Shapes$Inner.xml",
+                _junit(("app.Shapes$Inner", "area()", None)), t + 10**9)
+        assert self._check(executor, ["Shapes$Inner#area"], t) == (None, [])
+        assert self._check(executor, ["Shapes#area"], t) == (None, ["리포트에 없음: Shapes#area"])
+
+    def test_testcase_found_in_other_file(self, executor, tmp_project, t):
+        # surefire 는 바깥 클래스의 testcase 를 `…$Inner.xml` 에 넣는다 — 파일 이름이 아니라 classname 으로 찾는다.
+        rel = f"{MAVEN_DIR}/TEST-app.Shapes$Inner.xml"
+        _report(tmp_project, rel, _junit(("app.Shapes", "outer", "failure"), ("app.Shapes$Inner", "inner", None)),
+                t + 10**9)
+        assert self._check(executor, ["Shapes#outer"], t) == (self.FAIL_HEAD + f"Shapes#outer (failure, {rel})", [])
+
+    # --- 모호함: 판정하지 않고 경고만 ---
+
+    def test_same_simple_name_in_two_packages(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-a.OrderTest.xml", _junit(("a.OrderTest", "x()", None)), t + 10**9)
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-b.OrderTest.xml", _junit(("b.OrderTest", "x()", "failure")),
+                t + 10**9)
+        assert self._check(executor, ["OrderTest"], t) == (None, [f"여러 곳에서 찾음: OrderTest ({GRADLE_DIR})"])
+        assert self._check(executor, ["b.OrderTest"], t)[0] is not None
+
+    def test_same_class_in_two_modules(self, executor, tmp_project, t):
+        for mod, kind in (("m1", None), ("m2", "failure")):
+            _report(tmp_project, f"{mod}/{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "x()", kind)),
+                    t + 10**9)
+        assert self._check(executor, ["app.OrderTest#x"], t) == (
+            None, [f"여러 곳에서 찾음: app.OrderTest#x (m1/{GRADLE_DIR}, m2/{GRADLE_DIR})"])
+
+    # --- 판정 ---
+
+    @pytest.mark.parametrize("cases,mark,expected", [
+        ([("app.OrderTest", "a()", "failure")], "OrderTest#a",
+         ("AC 테스트 리포트 실패: OrderTest#a (failure, build/test-results/test/TEST-app.OrderTest.xml)", [])),
+        ([("app.OrderTest", "a()", "error")], "OrderTest#a",
+         ("AC 테스트 리포트 실패: OrderTest#a (error, build/test-results/test/TEST-app.OrderTest.xml)", [])),
+        ([("app.OrderTest", "a()", "skipped"), ("app.OrderTest", "b()", "failure")], "OrderTest",
+         ("AC 테스트 리포트 실패: OrderTest (failure, build/test-results/test/TEST-app.OrderTest.xml)", [])),
+        ([("app.OrderTest", "a()", None)], "OrderTest#a", (None, [])),
+        ([("app.OrderTest", "a()", "skipped"), ("app.OrderTest", "b()", None)], "OrderTest", (None, [])),
+        ([("app.OrderTest", "a()", "skipped"), ("app.OrderTest", "b()", "skipped")], "OrderTest",
+         (None, ["전부 건너뜀: OrderTest"])),
+        ([("app.OrderTest", "a()", None)], "OrderTest#zzz", (None, ["리포트에 없음: OrderTest#zzz"])),
+    ], ids=["failure", "error", "failure-with-skip", "pass", "pass-with-skip", "all-skipped", "missing"])
+    def test_verdict(self, executor, tmp_project, t, cases, mark, expected):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(*cases), t + 10**9)
+        assert self._check(executor, [mark], t) == expected
+
+    def test_failure_text_has_no_xml_message_and_is_cut_after_10(self, executor, tmp_project, t):
+        marks = [f"C{i:02d}#a" for i in range(12)]
+        for m in marks:
+            cls = m.split("#")[0]
+            _report(tmp_project, f"{GRADLE_DIR}/TEST-app.{cls}.xml", _junit((f"app.{cls}", "a()", "failure")),
+                    t + 10**9)
+        err, warns = self._check(executor, marks, t)
+        items = [f"{m} (failure, {GRADLE_DIR}/TEST-app.{m.split('#')[0]}.xml)" for m in marks]
+        assert err == self.FAIL_HEAD + "; ".join(items[:10]) + "; 외 2건"
+        assert "SECRET" not in err and warns == []
+
+    def test_warnings_follow_mark_order(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "s()", "skipped")),
+                t + 10**9)
+        assert self._check(executor, ["Nope#a", "OrderTest#s"], t) == (
+            None, ["리포트에 없음: Nope#a", "전부 건너뜀: OrderTest#s"])
+
+    # --- 기준 시각 ---
+
+    @pytest.mark.parametrize("delta", [-10**9, 0], ids=["older", "equal"])
+    def test_report_not_after_base_is_ignored_silently(self, executor, tmp_project, capsys, t, delta):
+        _report(tmp_project, f"{MAVEN_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a", "failure")), t + delta)
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-old-broken.xml", "<testsuite", t + delta)
+        assert self._check(executor, ["OrderTest#a"], t) == (None, ["리포트에 없음: OrderTest#a"])
+        assert capsys.readouterr().out == ""
+
+    def test_each_tool_has_its_own_base(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.G.xml", _junit(("app.G", "a()", "failure")), t + 10**9)
+        _report(tmp_project, f"{MAVEN_DIR}/TEST-app.M.xml", _junit(("app.M", "a", "failure")), t + 10**9)
+        err, warns = self._check(executor, ["G#a", "M#a"], t, maven_after=t + 2 * 10**9)
+        assert err == self.FAIL_HEAD + f"G#a (failure, {GRADLE_DIR}/TEST-app.G.xml)"
+        assert warns == ["리포트에 없음: M#a"]
+
+    # --- 찾는 경로 ---
+
+    @pytest.mark.parametrize("rel", [
+        "build/test-results/TEST-app.OrderTest.xml",
+        "build/test-results/test/sub/TEST-app.OrderTest.xml",
+        "build/test-results/test/app.OrderTest.xml",
+        "build/test-results/test/TEST-app.OrderTest.txt",
+        "out/test-results/test/TEST-app.OrderTest.xml",
+        "target/surefire-reports/sub/TEST-app.OrderTest.xml",
+        "target/failsafe-reports/TEST-app.OrderTest.xml",
+        ".hidden/build/test-results/test/TEST-app.OrderTest.xml",
+        "mod/.cache/target/surefire-reports/TEST-app.OrderTest.xml",
+        "node_modules/pkg/target/surefire-reports/TEST-app.OrderTest.xml",
+    ])
+    def test_paths_outside_the_two_forms_are_not_read(self, executor, tmp_project, capsys, t, rel):
+        _report(tmp_project, rel, _junit(("app.OrderTest", "a", "failure")), t + 10**9)
+        assert self._check(executor, ["OrderTest#a"], t) == (None, ["리포트에 없음: OrderTest#a"])
+        assert capsys.readouterr().out == ""
+
+    def test_module_and_custom_task_dirs_are_read(self, executor, tmp_project, t):
+        rel = "svc/order/build/test-results/integrationTest/TEST-app.OrderIT.xml"
+        _report(tmp_project, rel, _junit(("app.OrderIT", "a()", "failure")), t + 10**9)
+        assert self._check(executor, ["OrderIT#a"], t) == (self.FAIL_HEAD + f"OrderIT#a (failure, {rel})", [])
+
+    def test_symlinked_dir_is_not_followed(self, executor, tmp_project, capsys, t):
+        _report(tmp_project, "store/test/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a()", "failure")), t + 10**9)
+        (tmp_project / "mod/build").mkdir(parents=True)
+        os.symlink(tmp_project / "store", tmp_project / "mod/build/test-results")
+        assert self._check(executor, ["OrderTest#a"], t) == (None, ["리포트에 없음: OrderTest#a"])
+        assert capsys.readouterr().out == ""
+
+    # --- 읽지 않는 파일 ---
+
+    def _not_read(self, executor, capsys, t, rel, reason):
+        assert self._check(executor, ["OrderTest#a"], t) == (None, ["리포트에 없음: OrderTest#a"])
+        out = capsys.readouterr().out
+        assert out.startswith(f"  WARN: 테스트 리포트를 읽지 않았다 — {rel}: {reason}"), out
+        assert out.count("\n") == 1, out
+
+    def test_symlink_file_warns(self, executor, tmp_project, capsys, t):
+        real = _report(tmp_project, "store/x.xml", _junit(("app.OrderTest", "a()", "failure")), t + 10**9)
+        link = tmp_project / GRADLE_DIR / "TEST-link.xml"
+        link.parent.mkdir(parents=True)
+        os.symlink(real, link)
+        os.utime(link, ns=(t + 10**9, t + 10**9), follow_symlinks=False)
+        self._not_read(executor, capsys, t, f"{GRADLE_DIR}/TEST-link.xml", "심볼릭 링크다\n")
+
+    def test_big_file_warns(self, executor, tmp_project, capsys, t):
+        p = _report(tmp_project, f"{GRADLE_DIR}/TEST-big.xml", _junit(("app.OrderTest", "a()", "failure")))
+        with open(p, "r+b") as f:
+            f.truncate(10 * 1024 * 1024 + 1)
+        os.utime(p, ns=(t + 10**9, t + 10**9))
+        self._not_read(executor, capsys, t, f"{GRADLE_DIR}/TEST-big.xml", "10 MiB 를 넘는다\n")
+
+    def test_doctype_warns(self, executor, tmp_project, capsys, t):
+        text = _junit(("app.OrderTest", "a()", "failure")).replace(
+            "?>\n", '?>\n<!DOCTYPE testsuite [<!ENTITY x "y">]>\n', 1)
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-dt.xml", text, t + 10**9)
+        self._not_read(executor, capsys, t, f"{GRADLE_DIR}/TEST-dt.xml", "<!DOCTYPE 이 있다\n")
+
+    def test_broken_xml_warns(self, executor, tmp_project, capsys, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-bad.xml", "<testsuite><testcase", t + 10**9)
+        self._not_read(executor, capsys, t, f"{GRADLE_DIR}/TEST-bad.xml", "ParseError: ")
+
+    def test_same_reason_shows_5_then_rest_count(self, executor, tmp_project, capsys, t):
+        for i in range(7):
+            _report(tmp_project, f"{GRADLE_DIR}/TEST-b{i}.xml", "<testsuite><testcase", t + 10**9)
+        self._check(executor, ["OrderTest#a"], t)
+        lines = capsys.readouterr().out.splitlines()
+        assert [l.split(": ParseError")[0] for l in lines[:5]] == [
+            f"  WARN: 테스트 리포트를 읽지 않았다 — {GRADLE_DIR}/TEST-b{i}.xml" for i in range(5)]
+        assert lines[5:] == ["  WARN: 테스트 리포트를 읽지 않았다 — 외 2건: ParseError"]
+
+    def test_candidates_over_limit_are_cut(self, executor, tmp_project, capsys, t, monkeypatch):
+        monkeypatch.setattr(ex.StepExecutor, "REPORT_MAX_FILES", 2)
+        for c in "abc":
+            _report(tmp_project, f"{GRADLE_DIR}/TEST-{c}.xml", _junit((f"app.{c.upper()}", "a()", None)), t + 10**9)
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-old.xml", _junit(("app.Old", "a()", None)), t - 10**9)
+        assert self._check(executor, ["A#a", "B#a", "C#a"], t) == (None, ["리포트에 없음: C#a"])
+        assert capsys.readouterr().out == f"  WARN: 테스트 리포트를 읽지 않았다 — {GRADLE_DIR}/TEST-c.xml: 후보 2개를 넘는다\n"
+
+    # --- 고른 뒤 여는 사이에 바뀐 파일: 연 파일로 다시 확인한다 ---
+
+    @staticmethod
+    def _after_lstat(monkeypatch, path, action):
+        """path 를 lstat 으로 고른 직후 한 번 action() 을 돌린다(고른 뒤 여는 사이의 변경을 흉내 낸다)."""
+        real = os.lstat
+        done = []
+
+        def lstat(p, *a, **k):
+            st = real(p, *a, **k)
+            if not done and os.fspath(p) == str(path):
+                done.append(True)
+                action()
+            return st
+        monkeypatch.setattr(ex.os, "lstat", lstat)
+
+    def test_swapped_to_symlink_is_not_followed(self, executor, tmp_project, capsys, monkeypatch, t):
+        rel = f"{GRADLE_DIR}/TEST-app.OrderTest.xml"
+        target = _report(tmp_project, rel, _junit(("app.OrderTest", "a()", None)), t + 10**9)
+        real = _report(tmp_project, "store/x.xml", _junit(("app.OrderTest", "a()", "failure")), t + 10**9)
+
+        def swap():
+            target.unlink()
+            os.symlink(real, target)
+        self._after_lstat(monkeypatch, target, swap)
+        assert self._check(executor, ["OrderTest#a"], t) == (None, ["리포트에 없음: OrderTest#a"])
+        out = capsys.readouterr().out
+        assert out.startswith(f"  WARN: 테스트 리포트를 읽지 않았다 — {rel}: ") and out.count("\n") == 1, out
+
+    def test_replaced_by_old_file_is_skipped_silently(self, executor, tmp_project, capsys, monkeypatch, t):
+        target = _report(tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a()", None)),
+                         t + 10**9)
+        self._after_lstat(monkeypatch, target, lambda: _report(
+            tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a()", "failure")), t - 10**9))
+        assert self._check(executor, ["OrderTest#a"], t) == (None, ["리포트에 없음: OrderTest#a"])
+        assert capsys.readouterr().out == ""
+
+    def test_grown_past_limit_is_not_read(self, executor, tmp_project, capsys, monkeypatch, t):
+        rel = f"{GRADLE_DIR}/TEST-app.OrderTest.xml"
+        target = _report(tmp_project, rel, _junit(("app.OrderTest", "a()", "failure")), t + 10**9)
+
+        def grow():
+            with open(target, "r+b") as f:
+                f.truncate(10 * 1024 * 1024 + 1)
+            os.utime(target, ns=(t + 10**9, t + 10**9))
+        self._after_lstat(monkeypatch, target, grow)
+        self._not_read(executor, capsys, t, rel, "10 MiB 를 넘는다\n")
+
+    def test_swapped_to_fifo_does_not_block(self, executor, tmp_project, capsys, monkeypatch, t):
+        rel = f"{GRADLE_DIR}/TEST-app.OrderTest.xml"
+        target = _report(tmp_project, rel, _junit(("app.OrderTest", "a()", "failure")), t + 10**9)
+
+        def to_fifo():
+            target.unlink()
+            os.mkfifo(target)
+            os.utime(target, ns=(t + 10**9, t + 10**9))
+        self._after_lstat(monkeypatch, target, to_fifo)
+
+        def stuck(*_):
+            raise TimeoutError("FIFO 를 열다가 멈췄다")
+        old = signal.signal(signal.SIGALRM, stuck)
+        signal.alarm(5)
+        try:
+            self._not_read(executor, capsys, t, rel, "일반 파일이 아니다\n")
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+
+    # --- 읽지 않은 리포트가 있으면 실패를 확정하지 않는다 ---
+
+    UNCONFIRMED = "실패로 보이나 확정하지 않음: {} (읽지 않은 리포트가 있다)"
+
+    def test_failure_not_confirmed_when_a_report_was_not_read(self, executor, tmp_project, capsys, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a()", "failure")),
+                t + 10**9)
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-bad.xml", "<testsuite><testcase", t + 10**9)
+        assert self._check(executor, ["Nope#a", "OrderTest#a"], t) == (
+            None, ["리포트에 없음: Nope#a", self.UNCONFIRMED.format("OrderTest#a")])
+        assert f"WARN: 테스트 리포트를 읽지 않았다 — {GRADLE_DIR}/TEST-bad.xml: ParseError" in capsys.readouterr().out
+
+    def test_silently_skipped_old_report_does_not_count(self, executor, tmp_project, t):
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a()", "failure")),
+                t + 10**9)
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-bad.xml", "<testsuite><testcase", t - 10**9)
+        err, warns = self._check(executor, ["OrderTest#a"], t)
+        assert err == self.FAIL_HEAD + f"OrderTest#a (failure, {GRADLE_DIR}/TEST-app.OrderTest.xml)" and warns == []
+
+    # --- 파일별 해석 예외는 그 파일만 뺀다 ---
+
+    def test_unknown_encoding_skips_only_that_file(self, executor, tmp_project, capsys, t):
+        rel = f"{GRADLE_DIR}/TEST-enc.xml"
+        _report(tmp_project, rel, '<?xml version="1.0" encoding="x-unknown-enc"?>\n<testsuite/>\n', t + 10**9)
+        _report(tmp_project, f"{GRADLE_DIR}/TEST-app.OrderTest.xml",
+                _junit(("app.OrderTest", "a()", None), ("app.OrderTest", "s()", "skipped")), t + 10**9)
+        assert self._check(executor, ["OrderTest#a", "OrderTest#s"], t) == (None, ["전부 건너뜀: OrderTest#s"])
+        out = capsys.readouterr().out
+        assert out.startswith(f"  WARN: 테스트 리포트를 읽지 않았다 — {rel}: LookupError: ") and out.count("\n") == 1, out
+
+
+class TestReportCheckInStep:
+    """빌드가 exit 0 인 뒤 대조한다. 실패면 빌드 실패와 같은 길, 경고는 완료되는 시도의 것만 report_warnings 로 남긴다."""
+
+    FAIL = "AC 테스트 리포트 실패: OrderTest#a (failure, build/test-results/test/TEST-app.OrderTest.xml)"
+
+    @pytest.fixture
+    def run(self, executor):
+        executor._commit_step = MagicMock()
+        executor._commit_state = MagicMock()
+        executor._build_cmd = "true"
+
+        def go(step_text, actions, status="completed", **extra):
+            (executor._phase_dir / "step2.md").write_text(step_text)
+            return _session_acts(executor, actions, status, **extra)
+        return go
+
+    @pytest.fixture
+    def walk(self, monkeypatch):
+        w = MagicMock(return_value=iter(()))
+        monkeypatch.setattr(ex.os, "walk", w)
+        return w
+
+    @staticmethod
+    def _gradle(kind=None, cls="app.OrderTest", name="a()"):
+        def act(root):
+            _report(root, f"{GRADLE_DIR}/TEST-{cls}.xml", _junit((cls, name, kind)))
+        return act
+
+    def test_pass_completes_silently(self, executor, run, capsys):
+        calls = run(_ac_md("OrderTest#a"), [self._gradle()], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1
+        assert "테스트 리포트" not in capsys.readouterr().out
+        s = _step2_now(executor)
+        assert s["status"] == "completed" and "report_warnings" not in s
+
+    def test_failure_retries_like_build_failure(self, executor, run, capsys):
+        seen = []
+        calls = run(_ac_md("OrderTest#a"), [self._gradle("failure"), self._gradle()], summary="UI")
+        inner = executor._invoke_claude
+
+        def recording(step, preamble):
+            seen.append(_step2_now(executor).get("summary"))
+            return inner(step, preamble)
+
+        executor._invoke_claude = recording
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2 and self.FAIL in calls[1]
+        assert "SECRET" not in calls[1]
+        assert seen == [None, None]  # 대조 실패한 세션의 요약은 넘기지 않는다
+        assert f"↻ Step 2: retry 1/{ex.StepExecutor.MAX_RETRIES} — {self.FAIL}" in capsys.readouterr().out
+        executor._commit_step.assert_called_once()
+
+    def test_failure_every_attempt_marks_error(self, executor, run):
+        calls = run(_ac_md("OrderTest#a"), [self._gradle("failure")], summary="UI", error_message="세션 메모")
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES  # 시간 초과처럼 그 자리에서 끝내지 않는다
+        s = _step2_now(executor)
+        assert s["status"] == "error"
+        assert s["error_message"] == f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] {self.FAIL}"
+        assert "summary" not in s
+        assert executor._commit_step.call_count == 0
+        assert executor._commit_state.call_count == 1
+
+    def test_previous_attempt_gradle_report_is_still_read(self, executor, run):
+        # Gradle 은 입력이 안 바뀌면 :test 가 UP-TO-DATE 라 XML 을 다시 쓰지 않는다 — 앞 시도의 실패 XML 이 지금 결과다.
+        calls = run(_ac_md("OrderTest#a"), [self._gradle("failure"), lambda root: None], summary="UI")
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        s = _step2_now(executor)
+        assert s["status"] == "error"
+        assert s["error_message"] == f"[{ex.StepExecutor.MAX_RETRIES}회 시도 후 실패] {self.FAIL}"
+        assert "report_warnings" not in s
+
+    def test_gradle_report_from_before_step_is_ignored(self, executor, run, capsys):
+        self._gradle("failure")(Path(executor._root))  # step 시작 전(첫 세션 전)에 쓰인 리포트
+        time.sleep(0.01)
+        calls = run(_ac_md("OrderTest#a"), [lambda root: None], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1
+        assert _step2_now(executor)["report_warnings"] == ["리포트에 없음: OrderTest#a"]
+        assert "  ⚠ 테스트 리포트 대조 경고 1건 — 리포트에 없음: OrderTest#a\n" in capsys.readouterr().out
+
+    def test_maven_report_written_before_build_is_ignored(self, executor, run):
+        def act(root):
+            _report(root, f"{MAVEN_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a", "failure")))
+        calls = run(_ac_md("OrderTest#a"), [act], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1
+        assert _step2_now(executor)["report_warnings"] == ["리포트에 없음: OrderTest#a"]
+
+    def test_maven_report_written_by_build_is_read(self, executor, run):
+        calls = run(_ac_md("OrderTest#a"), [lambda root: None], summary="UI")
+        kinds = ["failure", None]
+
+        def build():
+            _report(executor._root, f"{MAVEN_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a", kinds.pop(0))))
+            return None
+
+        executor._run_build = build
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2
+        assert f"AC 테스트 리포트 실패: OrderTest#a (failure, {MAVEN_DIR}/TEST-app.OrderTest.xml)" in calls[1]
+
+    def test_warnings_of_failed_attempt_are_not_kept(self, executor, run):
+        def both_pass(root):
+            self._gradle()(root)
+            self._gradle(cls="app.Other", name="b()")(root)
+        calls = run(_ac_md("OrderTest#a", "Other#b"), [self._gradle("failure"), both_pass], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2
+        assert "report_warnings" not in _step2_now(executor)
+
+    def test_marks_are_fixed_before_first_session(self, executor, run):
+        def drop_marks_and_fail(root):
+            (root / "phases/ABC-1234/step2.md").write_text("# Step 2: UI\n\nUI를 구현하세요.\n")
+            self._gradle("failure")(root)
+        calls = run(_ac_md("OrderTest#a"), [drop_marks_and_fail, self._gradle()], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2 and self.FAIL in calls[1]
+
+    def test_unreadable_mark_warns_once_per_step(self, executor, run, capsys):
+        executor._build_cmd = "test -f marker || { touch marker; exit 1; }"
+        calls = run(_ac_md("OrderTest#a", extra="- 테스트 통과: `깨진 줄`\n"), [self._gradle()], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2
+        assert capsys.readouterr().out.count("WARN: 테스트 표기를 읽을 수 없다 — ") == 1
+
+    def test_unreadable_scope_keeps_marks(self, executor, run, capsys):
+        text = _scope_md(body="목록을 적지 않았다") + "\n- 테스트 통과: `OrderTest#a`\n"
+        calls = run(text, [self._gradle("failure"), self._gradle()], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2 and self.FAIL in calls[1]
+        assert capsys.readouterr().out.count("WARN: 범위 검사 실패 — ") == 1
+
+    @pytest.mark.parametrize("text", ["# Step 2: UI\n\nUI를 구현하세요.\n", _ac_md()], ids=["old-template", "no-marks"])
+    def test_no_marks_no_walk_no_output(self, executor, run, walk, capsys, text):
+        calls = run(text, [self._gradle("failure")], summary="UI", report_warnings=["심은 값"])
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1
+        walk.assert_not_called()
+        out = capsys.readouterr().out
+        assert "테스트 리포트" not in out and "테스트 표기" not in out
+        assert "report_warnings" not in _step2_now(executor)
+
+    def test_no_tests_build_skips_check(self, executor, run, walk, capsys):
+        executor._build_runs_tests = False
+        run(_ac_md("OrderTest#a"), [self._gradle("failure")], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        walk.assert_not_called()
+        assert capsys.readouterr().out.count("  테스트 리포트 대조 건너뜀 — 빌드가 테스트를 돌리지 않는다\n") == 1
+        assert "report_warnings" not in _step2_now(executor)
+
+    def test_unexpected_exception_warns_and_completes(self, executor, run, capsys):
+        executor._check_reports = MagicMock(side_effect=RuntimeError("폭발"))
+        run(_ac_md("OrderTest#a"), [self._gradle()], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert "  WARN: 테스트 리포트 확인 중 예외 — RuntimeError: 폭발\n" in capsys.readouterr().out
+        assert "report_warnings" not in _step2_now(executor)
+        executor._commit_step.assert_called_once()
+
+    @pytest.mark.parametrize("status,extra,build,code", [
+        ("blocked", {"blocked_reason": "API 키"}, "true", 2),
+        ("completed", {"summary": "UI"}, "exit 1", 1),
+        ("error", {"error_message": "막힘"}, "true", 1),
+    ], ids=["blocked", "build-failure", "session-error"])
+    def test_session_field_is_cleared_on_other_paths(self, executor, run, status, extra, build, code):
+        executor._build_cmd = build
+        run(_ac_md("OrderTest#a"), [self._gradle()], status, report_warnings=["심은 값"], **extra)
+        assert _run_step(executor) == code
+        assert "report_warnings" not in _step2_now(executor)
+
+    def test_unconfirmed_failure_completes_with_warning(self, executor, run, capsys):
+        def act(root):
+            self._gradle("failure")(root)
+            _report(root, f"{GRADLE_DIR}/TEST-bad.xml", "<testsuite><testcase")
+        calls = run(_ac_md("OrderTest#a"), [act], summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 1
+        item = TestCheckReports.UNCONFIRMED.format("OrderTest#a")
+        assert _step2_now(executor)["report_warnings"] == [item]
+        assert f"  ⚠ 테스트 리포트 대조 경고 1건 — {item}\n" in capsys.readouterr().out
+
+    def test_field_cleared_before_allowed_tools_restore_write(self, executor, run, capsys):
+        snapshots = []
+
+        def recording_write(p, data):
+            snapshots.append(json.dumps(data, ensure_ascii=False))
+            ex.StepExecutor._write_json(p, data)
+
+        def widen_tools(root):
+            self._gradle()(root)
+            _set_index(executor, allowed_tools=["Bash(rm *)"])
+
+        executor._write_json = recording_write
+        run(_ac_md("OrderTest#a"), [widen_tools], summary="UI", report_warnings=["심은 값"])
+        assert executor._execute_single_step(STEP2, "") is True
+        assert "세션이 allowed_tools 를 바꿨다" in capsys.readouterr().out  # 되돌리기 쓰기가 실제로 일어났다
+        assert snapshots and all("심은 값" not in s for s in snapshots)
+        assert "allowed_tools" not in json.loads(executor._index_file.read_text())
+
+    def test_session_timeout_clears_field_without_walk(self, executor, run, walk):
+        _set_index(executor, steps=[*json.loads(executor._index_file.read_text())["steps"][:2],
+                                    {"step": 2, "name": "ui", "status": "pending", "report_warnings": ["앞 실행 값"]}])
+        run(_ac_md("OrderTest#a"), [lambda root: {"timedOut": True}], summary="UI", report_warnings=["심은 값"])
+        assert _run_step(executor) == 1
+        s = _step2_now(executor)
+        assert s["status"] == "error" and "report_warnings" not in s
+        walk.assert_not_called()
+
+    def test_build_timeout_clears_field_without_walk(self, executor, run, walk):
+        executor._build_cmd = "sleep 20"
+        calls = run(_ac_md("OrderTest#a"), [self._gradle("failure")], summary="UI", report_warnings=["심은 값"])
+        with patch.object(ex.StepExecutor, "BUILD_TIMEOUT", 1):
+            assert _run_step(executor) == 1
+        assert len(calls) == 1
+        s = _step2_now(executor)
+        assert s["error_message"].startswith("AC 빌드 시간 초과(1초)") and "report_warnings" not in s
+        walk.assert_not_called()
+
+
+class TestUndecodableReportPath:
+    """UTF-8 로 쓸 수 없는 이름(서로게이트)의 폴더에 든 리포트도 문구에 안전하게 들어가 완료 커밋·실패 기록까지 간다.
+
+    real-fs 는 그 이름의 폴더를 실제로 만든다(만들 수 없는 파일시스템이면 건너뛴다). simulated 는 걷기·lstat·open 에서
+    이름을 바꿔 끼워 같은 문자열이 실행기에 들어가게 한다.
+    """
+
+    FAKE = "undecodable\udcff"
+    REAL = "undecodableQQ"
+    SHOWN = "undecodable\\udcff"
+
+    @pytest.fixture(params=["real-fs", "simulated"])
+    def where(self, request, executor, git_repo, tmp_project, monkeypatch):
+        if request.param == "real-fs":
+            try:
+                os.mkdir(os.path.join(str(tmp_project), self.FAKE))
+            except (OSError, UnicodeEncodeError) as e:
+                pytest.skip(f"이 파일시스템은 UTF-8 이 아닌 이름을 만들 수 없다: {e}")
+            name = self.FAKE
+        else:
+            name = self.REAL
+            real_walk, real_lstat, real_open = os.walk, os.lstat, os.open
+
+            def fix(p):
+                return p.replace(self.FAKE, self.REAL) if isinstance(p, str) else p
+
+            def walk(top, *a, **k):
+                for dp, dn, fn in real_walk(top, *a, **k):
+                    yield dp.replace(self.REAL, self.FAKE), dn, fn
+            monkeypatch.setattr(ex.os, "walk", walk)
+            monkeypatch.setattr(ex.os, "lstat", lambda p, *a, **k: real_lstat(fix(p), *a, **k))
+            monkeypatch.setattr(ex.os, "open", lambda p, *a, **k: real_open(fix(p), *a, **k))
+            monkeypatch.setattr(ex, "open", lambda p, *a, **k: open(fix(p), *a, **k), raising=False)
+        _seed(git_repo, tmp_project, {".gitignore": "build/\ntarget/\n", A_SRC: "class A {}\n"})
+        executor._build_cmd = "true"
+        return name
+
+    def _session(self, executor, dirs, kind):
+        def act(root):
+            _write(root, A_SRC, f"class A {{ long t = {time.time_ns()}L; }}\n")
+            for d in dirs:
+                _report(root, f"{d}/{GRADLE_DIR}/TEST-app.OrderTest.xml", _junit(("app.OrderTest", "a()", kind)))
+        return _session_acts(executor, [act], "completed", summary="UI")
+
+    def test_completion_commit(self, executor, git_repo, where):
+        (executor._phase_dir / "step2.md").write_text(_ac_md("OrderTest#a"))
+        self._session(executor, [where, "m2"], None)
+        assert executor._execute_single_step(STEP2, "") is True
+        assert _head_step2(git_repo)["report_warnings"] == [
+            f"여러 곳에서 찾음: OrderTest#a (m2/{GRADLE_DIR}, {self.SHOWN}/{GRADLE_DIR})"]
+
+    def test_failure_record(self, executor, git_repo, where):
+        (executor._phase_dir / "step2.md").write_text(_ac_md("OrderTest#a"))
+        calls = self._session(executor, [where], "failure")
+        assert _run_step(executor) == 1
+        assert len(calls) == ex.StepExecutor.MAX_RETRIES
+        s = _head_step2(git_repo)
+        assert s["status"] == "error"
+        assert s["error_message"].endswith(
+            f"AC 테스트 리포트 실패: OrderTest#a (failure, {self.SHOWN}/{GRADLE_DIR}/TEST-app.OrderTest.xml)")
+
+
+class TestBuildRunsTestsFlag:
+    """빌드 커맨드 로더가 「테스트를 돌리지 않는 빌드」를 판정하는 자리에서 그 여부를 함께 보관한다."""
+
+    def test_default_is_true(self, executor):
+        assert executor._build_runs_tests is True
+
+    @pytest.mark.parametrize("build,expected", [
+        ("sh ./mvnw verify   # 빌드 — 검증됨. 주의: 테스트 미실행", False),
+        (FILLED[1], True),
+    ], ids=["marked", "plain"])
+    def test_claude_md_block(self, executor, tmp_project, build, expected):
+        lines = list(FILLED)
+        lines[1] = build
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(lines))
+        executor._load_build_command()
+        assert executor._build_runs_tests is expected
+
+    @pytest.mark.parametrize("status,expected", [("no-tests", False), ("verified", True)])
+    def test_harness_json(self, executor, tmp_project, status, expected):
+        TestHarnessJsonBuildCommand._write_json(tmp_project, TestHarnessJsonBuildCommand._spec(build_status=status))
+        executor._load_build_command()
+        assert executor._build_runs_tests is expected
+
+
+class TestReportWarningsCommitted:
+    """report_warnings 는 완료 커밋에 들어가고, 다른 경로의 상태 커밋에는 남지 않는다."""
+
+    @pytest.fixture
+    def repo(self, executor, git_repo, tmp_project):
+        _seed(git_repo, tmp_project, {".gitignore": "build/\ntarget/\n", A_SRC: "class A {}\n"})
+        (executor._phase_dir / "step2.md").write_text(_ac_md("OrderTest#a"))
+        executor._build_cmd = "true"
+        return git_repo
+
+    @staticmethod
+    def _edit(root):
+        _write(root, A_SRC, "class A { int x; }\n")
+
+    def test_completion_commit_has_warnings(self, executor, repo):
+        _session_acts(executor, [self._edit], "completed", summary="UI", report_warnings=["심은 값"])
+        assert executor._execute_single_step(STEP2, "") is True
+        assert _head_step2(repo)["report_warnings"] == ["리포트에 없음: OrderTest#a"]
+        assert SUCCESS_MSG in repo("log", "--format=%s").splitlines()
+
+    @pytest.mark.parametrize("status,extra,build,code", [
+        ("blocked", {"blocked_reason": "API 키"}, "true", 2),
+        ("completed", {"summary": "UI"}, "exit 1", 1),
+    ], ids=["blocked", "build-failure"])
+    def test_state_commit_has_no_field(self, executor, repo, status, extra, build, code):
+        executor._build_cmd = build
+        _session_acts(executor, [self._edit], status, report_warnings=["심은 값"], **extra)
+        assert _run_step(executor) == code
+        assert "report_warnings" not in _head_step2(repo)
+
+    def test_failure_without_tree_change_is_retried(self, executor, repo, capsys):
+        # 리포트는 무시되는 build/ 아래라 phases/ 밖 작업 트리는 그대로다 — 그래도 대조 실패는 재시도한다.
+        gradle = TestReportCheckInStep._gradle
+        calls = _session_acts(executor, [_ok(gradle("failure")), _ok(gradle())], "completed", summary="UI")
+        assert executor._execute_single_step(STEP2, "") is True
+        assert len(calls) == 2
+        assert "재시도하지 않았다" not in capsys.readouterr().out

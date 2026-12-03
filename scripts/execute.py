@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import types
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Optional
@@ -93,6 +94,15 @@ class StepExecutor:
     SCOPE_WARN_MAX = 20  # scope_warnings 에 남기는 경로 수 — 넘으면 「외 N건」 한 항목으로 줄인다(index 가 커밋된다).
     SCOPE_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
     SCOPE_ITEM_RE = re.compile(r"\s*[-*] ")
+    # 테스트 리포트 대조: AC 칸의 `- 테스트 통과: `클래스[#메서드]`` 줄을 빌드가 남긴 JUnit XML 리포트에서 찾는다.
+    TEST_MARK_HEAD = "- 테스트 통과:"
+    _JAVA_ID = r"(?:[^\W\d]|\$)[\w$]*"
+    TEST_MARK_RE = re.compile(rf"{_JAVA_ID}(?:\.{_JAVA_ID})*(?:#{_JAVA_ID})?")
+    REPORT_FAIL_HEAD = "AC 테스트 리포트 실패"
+    REPORT_FAIL_MAX = 10  # 실패 문구에 넣는 표기 수 — 넘으면 「외 N건」
+    REPORT_MAX_BYTES = 10 * 1024 * 1024
+    REPORT_MAX_FILES = 5000
+    REPORT_WARN_SAME = 5  # 같은 이유로 읽지 않은 파일을 한 줄씩 보이는 수 — 넘으면 「외 N건」 한 줄
     DEFAULT_BRANCH_PREFIX = "feature/"
     DEFAULT_COMMIT_FORMAT = "[{ticket}] {message}"
     TZ = timezone(timedelta(hours=9))
@@ -106,6 +116,7 @@ class StepExecutor:
         self._auto_push = auto_push
         self._session_branch = self._UNCHECKED  # 세션 직전 브랜치 — 세션이 브랜치를 바꿨으면 출력을 저장하지 않는다.
         self._allowed_tools = list(self.DEFAULT_ALLOWED_TOOLS)  # run() 이 checkout 뒤 phase 값을 더해 다시 정한다.
+        self._build_runs_tests = True  # 빌드 커맨드 로더가 「테스트를 돌리지 않는 빌드」로 판정하면 False — 리포트 대조를 건너뛴다.
 
         if not self._phase_dir.is_dir():
             print(f"ERROR: {self._phase_dir} not found")
@@ -353,25 +364,7 @@ class StepExecutor:
         코드 펜스 안의 줄은 보지 않는다. 펜스는 여는 문자와 길이를 기억해 같은 문자·같거나 긴 길이로만 닫는다.
         목록 줄(`- `·`* `)마다 백틱 토막이 정확히 하나여야 한다. 그 밖의 꼴은 ValueError — 빈 범위로 보지 않는다.
         """
-        fence = None  # (문자, 길이)
-        section = None
-        for line in text.splitlines():
-            m = cls.SCOPE_FENCE_RE.match(line)
-            if fence:
-                mark = m.group(1) if m else ""
-                if mark[:1] == fence[0] and len(mark) >= fence[1] and not line[m.end():].strip():
-                    fence = None
-                continue
-            if m:
-                fence = (m.group(1)[0], len(m.group(1)))
-                continue
-            if section is None:
-                if line == "## 범위":
-                    section = []
-            elif line.startswith("## "):
-                break
-            else:
-                section.append(line)
+        section = cls._section_lines(text, "## 범위")
         if section is None:
             return None
         items = [line for line in section if cls.SCOPE_ITEM_RE.match(line)]
@@ -386,6 +379,172 @@ class StepExecutor:
                 raise ValueError(f"「범위」 목록 줄마다 백틱 경로가 하나여야 한다: {line.strip()}")
             patterns.append(ticks[0])
         return patterns
+
+    @classmethod
+    def _section_lines(cls, text: str, heading: str) -> Optional[list]:
+        """코드 펜스 밖에서 줄 전체가 heading 인 첫 줄 다음부터 다음 `## ` 제목 줄 전까지의 줄 목록. 제목이 없으면 None.
+
+        코드 펜스 안의 줄은 보지 않는다. 펜스는 여는 문자와 길이를 기억해 같은 문자·같거나 긴 길이로만 닫는다.
+        """
+        fence = None  # (문자, 길이)
+        section = None
+        for line in text.splitlines():
+            m = cls.SCOPE_FENCE_RE.match(line)
+            if fence:
+                mark = m.group(1) if m else ""
+                if mark[:1] == fence[0] and len(mark) >= fence[1] and not line[m.end():].strip():
+                    fence = None
+                continue
+            if m:
+                fence = (m.group(1)[0], len(m.group(1)))
+                continue
+            if section is None:
+                if line == heading:
+                    section = []
+            elif line.startswith("## "):
+                break
+            else:
+                section.append(line)
+        return section
+
+    @classmethod
+    def _read_test_marks(cls, text: str) -> list:
+        """`## Acceptance Criteria` 칸의 `- 테스트 통과:` 줄에서 `클래스` 또는 `클래스#메서드` 표기를 적힌 순서대로 읽는다.
+
+        줄마다 백틱 토막이 정확히 하나이고 그 값이 표기 꼴이어야 한다. 아니면 WARN 을 찍고 그 줄만 뺀다.
+        제목이 없거나 표기 줄이 없으면 빈 목록이다.
+        """
+        marks = []
+        for line in cls._section_lines(text, "## Acceptance Criteria") or []:
+            if not line.startswith(cls.TEST_MARK_HEAD):
+                continue
+            ticks = re.findall(r"`([^`]+)`", line)
+            if len(ticks) == 1 and cls.TEST_MARK_RE.fullmatch(ticks[0]):
+                marks.append(ticks[0])
+            else:
+                print(f"  WARN: 테스트 표기를 읽을 수 없다 — {line.strip()}")
+        return marks
+
+    @staticmethod
+    def _utf8(text: str) -> str:
+        """UTF-8 로 쓸 수 없는 글자(UTF-8 이 아닌 파일 이름에서 온 서로게이트)를 `\\udcff` 꼴로 바꾼다.
+        그대로 두면 화면 출력과 index 쓰기가 UnicodeEncodeError 로 죽는다."""
+        return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+    def _read_reports(self, gradle_after: int, maven_after: int) -> tuple:
+        """이번 시도에 쓰인 JUnit XML 리포트를 (저장소 상대 경로, XML 루트) 목록으로 읽는다. 걷는 순서는 이름순이다.
+        (리포트 목록, WARN 을 찍고 뺀 파일이 있는지)를 돌려준다.
+
+        Gradle `…/build/test-results/<한 단계>/TEST-*.xml` 은 gradle_after, Maven `…/target/surefire-reports/TEST-*.xml` 은
+        maven_after 보다 수정 시각이 뒤인 파일만 본다(같거나 이르면 이번 결과인지 알 수 없어 조용히 뺀다).
+        `.` 으로 시작하는 폴더·node_modules·심볼릭 링크 폴더는 들어가지 않는다. 링크·일반 파일 아님·크기 초과·`<!DOCTYPE`·
+        후보 수 초과·읽기와 해석 예외는 WARN 을 찍고 그 파일을 뺀다. 고른 뒤 여는 사이에 파일이 바뀔 수 있어, 링크를 따라가지
+        않고 연 파일의 fstat 로 종류·시각·크기를 다시 본다.
+        """
+        candidates, skipped = [], []  # skipped: (상대 경로, 이유, 같은 이유로 묶는 이름)
+        for dirpath, dirnames, filenames in os.walk(self._root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "node_modules")
+            rel_dir = self._utf8(Path(os.path.relpath(dirpath, self._root)).as_posix())
+            parts = rel_dir.split("/")
+            if parts[-3:-1] == ["build", "test-results"]:
+                after = gradle_after
+            elif parts[-2:] == ["target", "surefire-reports"]:
+                after = maven_after
+            else:
+                continue
+            for name in sorted(filenames):
+                if not (name.startswith("TEST-") and name.endswith(".xml")):
+                    continue
+                rel, full = self._utf8(f"{rel_dir}/{name}"), os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(full)
+                except OSError as e:
+                    skipped.append((rel, self._utf8(f"{type(e).__name__}: {e}"), type(e).__name__))
+                    continue
+                if st.st_mtime_ns <= after:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    skipped.append((rel, "심볼릭 링크다", "심볼릭 링크다"))
+                elif not stat.S_ISREG(st.st_mode):
+                    skipped.append((rel, "일반 파일이 아니다", "일반 파일이 아니다"))
+                else:
+                    candidates.append((rel, full, after))
+        over = f"후보 {self.REPORT_MAX_FILES}개를 넘는다"
+        skipped += [(rel, over, over) for rel, _, _ in candidates[self.REPORT_MAX_FILES:]]
+
+        reports = []
+        for rel, full, after in candidates[:self.REPORT_MAX_FILES]:
+            try:
+                # 링크면 열지 않고(O_NOFOLLOW), 그사이 FIFO 로 바뀌었어도 열기에서 멈추지 않는다(O_NONBLOCK).
+                with os.fdopen(os.open(full, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+                    st = os.fstat(f.fileno())
+                    if not stat.S_ISREG(st.st_mode):
+                        skipped.append((rel, "일반 파일이 아니다", "일반 파일이 아니다"))
+                        continue
+                    if st.st_mtime_ns <= after:
+                        continue
+                    data = f.read(self.REPORT_MAX_BYTES + 1)
+                if st.st_size > self.REPORT_MAX_BYTES or len(data) > self.REPORT_MAX_BYTES:
+                    skipped.append((rel, "10 MiB 를 넘는다", "10 MiB 를 넘는다"))
+                    continue
+                if b"<!DOCTYPE" in data:  # 엔티티 확장 등 DTD 를 해석하지 않는다
+                    skipped.append((rel, "<!DOCTYPE 이 있다", "<!DOCTYPE 이 있다"))
+                    continue
+                reports.append((rel, ET.fromstring(data)))
+            except Exception as e:
+                # 파일 하나의 읽기·해석 예외(지원하지 않는 인코딩 선언의 LookupError 등)는 그 파일만 뺀다.
+                skipped.append((rel, self._utf8(f"{type(e).__name__}: {e}"), type(e).__name__))
+
+        seen = {}
+        for rel, reason, key in skipped:
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] <= self.REPORT_WARN_SAME:
+                print(f"  WARN: 테스트 리포트를 읽지 않았다 — {rel}: {reason}")
+        for key, n in seen.items():
+            if n > self.REPORT_WARN_SAME:
+                print(f"  WARN: 테스트 리포트를 읽지 않았다 — 외 {n - self.REPORT_WARN_SAME}건: {key}")
+        return reports, bool(skipped)
+
+    def _check_reports(self, marks: list, gradle_after: int, maven_after: int) -> tuple:
+        """표기마다 리포트의 testcase 를 찾아 판정한다. (실패 문구 또는 None, 경고 항목 목록)을 돌려준다.
+
+        클래스에 `.` 이 있으면 classname 전체가, 없으면 classname 의 마지막 `.` 뒤가 같아야 한다. 메서드는 name 에서 끝의 `[…]`,
+        그다음 끝의 `(…)` 를 뗀 값과 비교한다. 맞은 testcase 가 (리포트 폴더, classname) 둘 이상에서 나오면 판정하지 않고 경고한다.
+        실패 문구에는 XML 의 message·본문을 넣지 않는다(프롬프트와 커밋되는 상태 파일로 들어간다).
+        WARN 을 찍고 뺀 리포트가 하나라도 있으면 실패를 확정하지 않고 경고로 남긴다 — 뺀 파일에 같은 표기의 다른 조합이
+        있었다면 「여러 곳에서 찾음」이었을 것이다. 기준 시각 때문에 조용히 뺀 파일은 세지 않는다.
+        """
+        reports, unread = self._read_reports(gradle_after, maven_after)
+        cases = []  # (리포트 폴더, classname, 메서드 이름, failure·error·skipped·None, 파일)
+        for rel, root in reports:
+            for tc in root.iter("testcase"):
+                kind = next((k for k in ("failure", "error", "skipped") if tc.find(k) is not None), None)
+                name = re.sub(r"\([^()]*\)$", "", re.sub(r"\[[^\[\]]*\]$", "", tc.get("name", "")))
+                cases.append((rel.rsplit("/", 1)[0], tc.get("classname", ""), name, kind, rel))
+
+        fails, warnings = [], []
+        for mark in marks:
+            cls, _, method = mark.partition("#")
+            hit = [c for c in cases
+                   if (c[1] == cls if "." in cls else c[1].rsplit(".", 1)[-1] == cls) and (not method or c[2] == method)]
+            if len({(c[0], c[1]) for c in hit}) > 1:
+                warnings.append(f"여러 곳에서 찾음: {mark} ({', '.join(sorted({c[0] for c in hit}))})")
+            elif not hit:
+                warnings.append(f"리포트에 없음: {mark}")
+            else:
+                bad = next((c for c in hit if c[3] in ("failure", "error")), None)
+                if bad and unread:
+                    warnings.append(f"실패로 보이나 확정하지 않음: {mark} (읽지 않은 리포트가 있다)")
+                elif bad:
+                    fails.append(f"{mark} ({bad[3]}, {bad[4]})")
+                elif all(c[3] == "skipped" for c in hit):
+                    warnings.append(f"전부 건너뜀: {mark}")
+        if not fails:
+            return None, warnings
+        shown = fails[:self.REPORT_FAIL_MAX]
+        if len(fails) > self.REPORT_FAIL_MAX:
+            shown.append(f"외 {len(fails) - self.REPORT_FAIL_MAX}건")
+        return f"{self.REPORT_FAIL_HEAD}: " + "; ".join(shown), warnings
 
     @staticmethod
     def _scope_match(pattern: str, path: str) -> bool:
@@ -699,6 +858,7 @@ class StepExecutor:
             stop(f"`미검증` 표시가 있다: {line}")
         if "테스트 미실행" in line:
             print(f"  WARN: 빌드 줄에 `테스트 미실행` 표시가 있다 — AC 빌드는 테스트를 돌리지 않는다: {line}")
+            self._build_runs_tests = False
         return line
 
     SPEC_FILE = ".claude/harness.json"
@@ -738,6 +898,7 @@ class StepExecutor:
             stop(f"build_status 가 `unverified` 다: {build}")
         if status == "no-tests":
             print(f"  WARN: {self.SPEC_FILE} 의 build_status 가 `no-tests` 다 — AC 빌드는 테스트를 돌리지 않는다: {build}")
+            self._build_runs_tests = False
         return build
 
     def _load_allowed_tools(self) -> list:
@@ -1000,15 +1161,20 @@ class StepExecutor:
         step_base = self._git_state()[0]
         # 범위 밖 변경 경고의 「범위」는 첫 세션 전에 한 번 읽어 고정한다 — 세션이 step 파일을 고쳐도 검사는 이 값으로 한다.
         # 프롬프트용 읽기(_invoke_claude, 시도마다)와 따로 읽는다. step 파일이 없으면 범위 검사만 건너뛴다.
+        # 리포트 대조 표기도 같은 때 한 번 읽어 고정한다 — 「범위」 칸이 잘못돼도 표기는 읽는다.
         scope = None
+        marks = []
         try:
             step_file = self._phase_dir / f"step{step_num}.md"
             if step_file.exists():
-                scope = self._read_scope(step_file.read_text(encoding="utf-8"))
+                text = step_file.read_text(encoding="utf-8")
+                marks = self._read_test_marks(text)
+                scope = self._read_scope(text)
         except Exception as e:
             print(f"  WARN: 범위 검사 실패 — {type(e).__name__}: {e}")
 
         no_field = object()
+        step_start = None  # Gradle 리포트 기준 시각 — 첫 시도 세션 직전에 한 번 잰다.
         for attempt in range(1, self.MAX_RETRIES + 1):
             index = self._read_json(self._index_file)
             tools_before = index.get("allowed_tools", no_field)
@@ -1024,6 +1190,10 @@ class StepExecutor:
             self._session_branch = git_before[1]
             # 세션이 phases/ 밖을 바꿨는지는 시도마다 세션 직전·직후로 본다(빌드 전). 다른 프로세스가 쓴 것도 변경으로 본다.
             tree_before = self._tree_fingerprint()
+            # Gradle 은 입력이 그대로면 :test 가 UP-TO-DATE 라 리포트를 다시 쓰지 않는다(세션이 먼저 빌드했거나 앞 시도에서
+            # 같은 입력으로 돌았을 때). 테스트를 다시 돌리면 옛 XML 을 지우므로, 빌드 exit 0 뒤 남은 XML 은 지금 입력의 결과다.
+            if step_start is None:
+                step_start = time.time_ns()
             with progress_indicator(tag) as pi:
                 out = self._invoke_claude(step, preamble)
             elapsed = int(pi.elapsed)
@@ -1066,9 +1236,14 @@ class StepExecutor:
                 for s in index["steps"]:
                     if s["step"] == step_num:
                         s.pop("summary", None)
+                        s.pop("report_warnings", None)  # 리포트 대조 경고는 완료되는 시도의 값만 남긴다
             else:
                 index = self._read_json(self._index_file)
                 status = next((s.get("status", "pending") for s in index["steps"] if s["step"] == step_num), "pending")
+                # 리포트 대조 경고는 완료되는 시도의 값만 남긴다 — 아래 되돌리기 쓰기를 포함해 index 를 쓰기 전에 지운다.
+                for s in index["steps"]:
+                    if s["step"] == step_num:
+                        s.pop("report_warnings", None)
                 # 세션이 자기 권한 목록을 넓혀 다음 실행에 남기지 못하게 세션 전 값으로 되돌린다(판정은 그대로).
                 # session_err 경로는 세션 전 index 를 쓰므로 따로 되돌릴 것이 없다.
                 if index.get("allowed_tools", no_field) != tools_before:
@@ -1111,13 +1286,25 @@ class StepExecutor:
                 print(f"  ⚠ 권한 거부 {len(denials)}건 — " + "; ".join(denials))
 
             build_err = None
+            report_warnings = []
             if status == "completed":
                 # 빌드가 통과하기 전에는 completed 를 남기지 않는다 — 빌드 중 실행기가 죽으면 다음 실행이 이 step 을 다시 돈다.
                 for s in index["steps"]:
                     if s["step"] == step_num:
                         s["status"] = "pending"
                 self._write_json(self._index_file, index)
+                build_start = time.time_ns()  # Maven 리포트 기준 시각 — Maven 은 지워진 테스트의 옛 리포트를 남긴다.
                 build_err = self._run_build()
+                if build_err is None and marks:
+                    # 리포트 대조 실패는 빌드 실패와 같은 길로 간다(요약 삭제·재시도·실패 기록). 경고는 판정을 바꾸지 않는다.
+                    if not self._build_runs_tests:
+                        print("  테스트 리포트 대조 건너뜀 — 빌드가 테스트를 돌리지 않는다")
+                    else:
+                        try:
+                            build_err, report_warnings = self._check_reports(marks, step_start, build_start)
+                        except Exception as e:
+                            # 관찰용 검사와 같다 — 대조 코드가 고장 나서 step 을 막지 않게 WARN 으로 남기고 통과로 둔다.
+                            print(f"  WARN: 테스트 리포트 확인 중 예외 — {type(e).__name__}: {e}")
                 if build_err is not None:
                     # 빌드가 통과하지 않은 세션의 요약은 다음 시도·다음 step 에 넘기지 않는다.
                     for s in index["steps"]:
@@ -1131,7 +1318,11 @@ class StepExecutor:
                     if s["step"] == step_num:
                         s["status"] = "completed"
                         s["completed_at"] = ts
+                        if report_warnings:
+                            s["report_warnings"] = report_warnings
                 self._write_json(self._index_file, index)
+                if report_warnings:
+                    print(f"  ⚠ 테스트 리포트 대조 경고 {len(report_warnings)}건 — " + "; ".join(report_warnings))
                 self._commit_step(step_num, step_name)
                 # 세션이 summary 에 적은 막다른 길·미확인을 완료 줄 바로 위에 올린다(관찰만 — 판정·상태는 그대로).
                 summary = next((s.get("summary") or "" for s in index["steps"] if s["step"] == step_num), "")
