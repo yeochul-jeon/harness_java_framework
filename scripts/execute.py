@@ -759,6 +759,9 @@ class StepExecutor:
             )
         return (
             f"당신은 {self._project} 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\n"
+            # 실행기가 무엇으로 다시 검증하는지 알린다 — 프로젝트 규칙 전문이 길어도 묻히지 않게 그보다 앞에 둔다.
+            f"이 step이 \"completed\"로 끝나면 실행기가 이 커맨드를 프로젝트 루트에서 다시 돌려 통과해야 완료로 확정한다: "
+            f"`{self._build_cmd}`\n\n"
             f"{guardrails}\n\n---\n\n"
             f"{step_context}{retry_section}"
             f"## 작업 규칙\n\n"

@@ -87,6 +87,7 @@ def executor(tmp_project, phase_dir):
     inst._phase_dir_name = "ABC-1234"
     inst._index_file = phase_dir / "index.json"
     inst._top_index_file = tmp_project / "phases" / "index.json"
+    inst._build_cmd = "./gradlew build"  # run() 이 CLAUDE.md 에서 읽어 두는 값 — 머리말이 이 값을 보인다
     return inst
 
 
@@ -2705,7 +2706,10 @@ class TestPreambleDeadEnds:
     def test_only_item_5_changes_without_prev_error(self, executor):
         pre = executor._build_preamble("G", "CTX\n\n")
         assert pre.startswith(
-            "당신은 TestProject 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\nG\n\n---\n\nCTX\n\n## 작업 규칙\n\n"
+            "당신은 TestProject 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\n"
+            "이 step이 \"completed\"로 끝나면 실행기가 이 커맨드를 프로젝트 루트에서 다시 돌려 통과해야 완료로 확정한다: "
+            "`./gradlew build`\n\n"
+            "G\n\n---\n\nCTX\n\n## 작업 규칙\n\n"
             "1. 이전 step에서 작성된 코드를 확인하고 일관성을 유지하라.\n"
             "2. 이 step에 명시된 작업만 수행하라. 추가 기능이나 파일을 만들지 마라.\n"
             "3. 기존 테스트를 깨뜨리지 마라.\n"
@@ -3612,3 +3616,33 @@ class TestSummaryMarksWarned:
         s = json.loads(executor._index_file.read_text())["steps"][2]
         assert s["summary"] == summary
         assert s["status"] == "completed"
+
+
+class TestBuildCommandInPrompt:
+    """step 프롬프트가 실행기가 다시 돌릴 빌드 커맨드를 프로젝트 규칙 전문보다 앞에 한 번 보인다."""
+
+    ITEM = '이 step이 "completed"로 끝나면 실행기가 이 커맨드를 프로젝트 루트에서 다시 돌려 통과해야 완료로 확정한다: '
+
+    def test_item_once_on_first_and_retry(self, executor):
+        calls = _session_does(executor, "completed", summary="UI")
+        executor._commit_step = MagicMock()
+        executor._build_cmd = "test -f marker || { touch marker; exit 1; }"
+        assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        assert len(calls) == 2  # 첫 시도 빌드 실패 → 재시도
+        item = self.ITEM + "`test -f marker || { touch marker; exit 1; }`\n"
+        assert [p.count(item) for p in calls] == [1, 1]
+        assert [p.count(self.ITEM) for p in calls] == [1, 1]
+
+    def test_tail_comment_kept(self, executor):
+        executor._build_cmd = "./gradlew build  # 테스트 미실행"
+        pre = executor._build_preamble("", "")
+        assert pre.count(self.ITEM + "`./gradlew build  # 테스트 미실행`\n") == 1
+
+    def test_before_long_project_rules(self, executor, tmp_project):
+        body = "".join(f"규칙 {i}\n" for i in range(300))
+        (tmp_project / "CLAUDE.md").write_text("# 프로젝트\n\n" + body)
+        with patch.object(ex, "ROOT", tmp_project):
+            guardrails = executor._load_guardrails()
+        pre = executor._build_preamble(guardrails, "")
+        assert "규칙 299" in pre
+        assert pre.index(self.ITEM) < pre.index("## 프로젝트 규칙 (CLAUDE.md)")
