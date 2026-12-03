@@ -173,6 +173,15 @@ class StepExecutor:
             print(f"  WARN: commit_format '{self._commit_format}' 형식 오류 — 기본값 사용")
             return self.DEFAULT_COMMIT_FORMAT.format(ticket=self._phase_name, message=message)
 
+    SUMMARY_MARKS = ("막다른 길:", "미확인:")
+
+    @classmethod
+    def _summary_marks(cls, summary: str) -> list:
+        """summary 안의 `막다른 길:`·`미확인:` 부분을 적힌 순서대로. 각 부분은 표식부터 다음 표식이나 끝까지, 줄바꿈은 한 줄로 잇는다."""
+        starts = sorted(m.start() for mark in cls.SUMMARY_MARKS for m in re.finditer(re.escape(mark), summary))
+        return [" ".join(summary[a:b].splitlines()).strip()
+                for a, b in zip(starts, starts[1:] + [len(summary)])]
+
     def _checkout_branch(self) -> bool:
         """기능 브랜치로 전환한다. 아직 없으면 만들지 않고 True 를 돌려준다 — run() 이 시작 전 검사 뒤에 만든다."""
         branch = self._branch_name()
@@ -186,7 +195,8 @@ class StepExecutor:
         if r.stdout.strip() == branch:
             return False
 
-        if self._run_git("rev-parse", "--verify", branch).returncode != 0:
+        # 로컬 브랜치만 본다 — 같은 이름의 태그만 있을 때 그 태그 커밋에 detached 로 가지 않게 한다.
+        if self._run_git("rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode != 0:
             return True
         self._switch_branch(create=False)
         return False
@@ -1076,6 +1086,10 @@ class StepExecutor:
                         s["completed_at"] = ts
                 self._write_json(self._index_file, index)
                 self._commit_step(step_num, step_name)
+                # 세션이 summary 에 적은 막다른 길·미확인을 완료 줄 바로 위에 올린다(관찰만 — 판정·상태는 그대로).
+                summary = next((s.get("summary") or "" for s in index["steps"] if s["step"] == step_num), "")
+                for mark in self._summary_marks(summary):
+                    print(f"  ⚠ {mark}")
                 print(f"  ✓ Step {step_num}: {step_name} [{elapsed}s]")
                 return True
 

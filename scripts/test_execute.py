@@ -3506,3 +3506,109 @@ class TestStartOnRunBranch:
         assert f"Branch: {self.BRANCH}" in out
         assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == self.BRANCH
         assert executor._build_cmd == "true  # 테스트 미실행"
+
+    # --- 같은 이름의 태그 ---
+
+    def test_tag_only_creates_branch_from_head(self, executor, tmp_project, monkeypatch, capsys):
+        g = self._repo(tmp_project, monkeypatch)
+        g("tag", self.BRANCH)
+        g("commit", "-q", "--allow-empty", "-m", "after tag")
+        head = g("rev-parse", "HEAD").strip()
+        assert self._run(executor) == 0
+        assert f"Branch: {self.BRANCH}" in capsys.readouterr().out
+        assert g("symbolic-ref", "-q", "HEAD").strip() == f"refs/heads/{self.BRANCH}"  # detached 아님
+        assert g("rev-parse", "HEAD").strip() == head  # 태그 커밋이 아니라 현재 HEAD 에서 땄다
+
+    def test_tag_and_branch_switches_to_branch(self, executor, tmp_project, monkeypatch, capsys):
+        g = self._repo(tmp_project, monkeypatch)
+        g("branch", self.BRANCH)
+        branch_head = g("rev-parse", "HEAD").strip()
+        g("commit", "-q", "--allow-empty", "-m", "after branch")
+        g("tag", self.BRANCH)  # 태그는 브랜치와 다른 커밋을 가리킨다
+        assert self._run(executor) == 0
+        assert f"Branch: {self.BRANCH}" in capsys.readouterr().out
+        assert g("symbolic-ref", "-q", "HEAD").strip() == f"refs/heads/{self.BRANCH}"
+        assert g("rev-parse", "HEAD").strip() == branch_head
+
+
+class TestSummaryMarksWarned:
+    """completed 로 끝난 step 의 summary 에 `막다른 길:`·`미확인:` 이 있으면 완료 줄 바로 위에 한 줄씩 올린다."""
+
+    @pytest.fixture(autouse=True)
+    def _indicator_measures_42s(self, monkeypatch):
+        import types
+
+        @contextlib.contextmanager
+        def fake(label):
+            yield types.SimpleNamespace(elapsed=42.0)
+
+        monkeypatch.setattr(ex, "progress_indicator", fake)
+
+    @staticmethod
+    def _complete(executor, capsys, summary, build="true"):
+        _session_does(executor, "completed", summary=summary)
+        executor._commit_step = lambda *a: print("  Commit: ui")
+        executor._build_cmd = build
+        assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        out = capsys.readouterr().out
+        assert out.count("✓ Step 2: ui [42s]\n") == 1
+        return out
+
+    @staticmethod
+    def _warned(out):
+        """완료 줄 바로 위에 이어진 ⚠ 막다른 길·미확인 줄들."""
+        lines = out.splitlines()
+        i = lines.index("  ✓ Step 2: ui [42s]")
+        warned = []
+        while i > 0 and lines[i - 1].startswith(("  ⚠ 막다른 길:", "  ⚠ 미확인:")):
+            i -= 1
+            warned.insert(0, lines[i])
+        return warned
+
+    def test_dead_end(self, executor, capsys):
+        out = self._complete(executor, capsys, "패턴 추가. 막다른 길: python 변환 — 권한 거부, LF 그대로다")
+        assert self._warned(out) == ["  ⚠ 막다른 길: python 변환 — 권한 거부, LF 그대로다"]
+
+    def test_unverified(self, executor, capsys):
+        out = self._complete(executor, capsys, "UI 완료. 미확인: 실제 브라우저 표시")
+        assert self._warned(out) == ["  ⚠ 미확인: 실제 브라우저 표시"]
+
+    def test_both_in_written_order(self, executor, capsys):
+        out = self._complete(executor, capsys, "UI 완료. 막다른 길: sed 치환 — 줄끝 깨짐. 미확인: 실제 브라우저 표시")
+        assert self._warned(out) == ["  ⚠ 막다른 길: sed 치환 — 줄끝 깨짐.", "  ⚠ 미확인: 실제 브라우저 표시"]
+
+    def test_unverified_none_shown_as_written(self, executor, capsys):
+        out = self._complete(executor, capsys, "UI 완료. 미확인: 없음")
+        assert self._warned(out) == ["  ⚠ 미확인: 없음"]
+
+    def test_no_marks_no_line(self, executor, capsys):
+        out = self._complete(executor, capsys, "UI 완료")
+        assert "⚠" not in out
+
+    def test_word_without_colon_not_warned(self, executor, capsys):
+        out = self._complete(executor, capsys, "막다른 길 없이 한 번에 끝남. 미확인 항목 없음")
+        assert "⚠" not in out
+
+    def test_newlines_joined(self, executor, capsys):
+        out = self._complete(executor, capsys, "UI 완료.\n막다른 길: sed 치환\n— 줄끝 깨짐\n미확인: 표시")
+        assert self._warned(out) == ["  ⚠ 막다른 길: sed 치환 — 줄끝 깨짐", "  ⚠ 미확인: 표시"]
+
+    def test_completed_after_retry_once(self, executor, capsys, tmp_project):
+        out = self._complete(executor, capsys, "UI 완료. 미확인: 표시",
+                             build="test -f marker || { touch marker; exit 1; }")
+        assert "↻ Step 2: retry 1/" in out
+        assert out.count("⚠ 미확인: 표시") == 1
+        assert self._warned(out) == ["  ⚠ 미확인: 표시"]
+
+    def test_blocked_not_warned(self, executor, capsys):
+        _session_does(executor, "blocked", blocked_reason="키 없음. 미확인: 인증", summary="미확인: 인증")
+        executor._commit_state = MagicMock()
+        assert _run_step(executor) == 2
+        assert "⚠ 미확인" not in capsys.readouterr().out
+
+    def test_state_unchanged(self, executor, capsys):
+        summary = "UI 완료. 미확인: 표시"
+        self._complete(executor, capsys, summary)
+        s = json.loads(executor._index_file.read_text())["steps"][2]
+        assert s["summary"] == summary
+        assert s["status"] == "completed"
