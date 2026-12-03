@@ -22,6 +22,7 @@
 > CRITICAL: 이 섹션이 빌드·테스트 커맨드의 **단일 진실원(single source of truth)** 이다.
 > step의 Acceptance Criteria는 여기 적힌 커맨드를 그대로 쓰고, execute.py는 빌드 줄을 읽어 다시 돌린다.
 > `.claude/harness.json`이 있으면 execute.py와 Stop hook은 이 블록 대신 그 파일을 읽는다.
+> 두 곳의 값이 다르면 그 파일의 값이 쓰인다. 커맨드를 고칠 때는 두 곳을 함께 고친다.
 > 다른 커맨드를 임의로 지어내지 마라. 이 섹션이 비어 있거나 틀렸다고 판단되면
 > 작업을 진행하지 말고 `/bootstrap`을 실행하라고 사용자에게 알려라.
 
