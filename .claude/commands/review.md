@@ -15,7 +15,7 @@
 2. **기술 스택 준수**: ADR에 정의된 기술 선택을 벗어나지 않았는가?
 3. **테스트 존재**: 새로운 기능에 대한 테스트가 작성되어 있는가?
 4. **CRITICAL 규칙**: CLAUDE.md의 CRITICAL 규칙을 위반하지 않았는가?
-5. **빌드 가능**: `CLAUDE.md`의 `## 명령어`에 적힌 빌드 커맨드가 에러 없이 통과하는가?
+5. **빌드 가능**: `.claude/harness.json`의 `commands.build`에 적힌 빌드 커맨드가 에러 없이 통과하는가?
 6. **트랜잭션 경계**: `@Transactional`이 올바른 레이어(Service/UseCase/ApplicationService)에 적용됐는가? Controller에 직접 선언되지 않았는가?
 7. **N+1 쿼리**: JPA면 `fetch join`/`@EntityGraph`를 썼는가, MyBatis면 루프 안에서 단건 조회를 반복하지 않는가?
 8. **DTO 분리**: 영속성 모델(`@Entity`·매퍼 결과 객체)이 `@RestController` 응답으로 직접 노출되지 않았는가?

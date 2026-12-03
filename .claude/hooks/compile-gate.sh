@@ -25,21 +25,13 @@ if ! cd -- "$CLAUDE_PROJECT_DIR"; then
   echo 'compile-gate: 프로젝트 루트로 이동하지 못해 컴파일을 검사하지 못했습니다(통과).' >&2
   exit 1
 fi
-# CLAUDE.md `## 명령어` 절의 첫 코드 블록이 4줄(실행·빌드·테스트·컴파일)이면 넷째 줄을 컴파일 커맨드로 쓴다.
-# 읽는 규칙은 scripts/execute.py 의 _load_build_command 와 같다: 절 제목은 줄 전체가 같아야 하고, 다음 `## ` 줄에서 멈추며,
-# 블록 안의 빈 줄은 세지 않고 줄 앞뒤 공백은 뗀다. 블록이 닫히지 않았거나 4줄이 아니거나, 넷째 줄이 `#`(주석만)이나
-# `{`(placeholder)로 시작하면 쓰지 않고 아래의 고정 커맨드로 간다.
-# state: 0 = 절 찾는 중, 1 = 절 안, 2 = 블록 안, 3 = 블록 닫힘
 compile_cmd=
-state=0
 # 커맨드 데이터 파일 `.claude/harness.json` 이 있으면 그 파일의 commands.compile 만 쓴다. 쓸 수 없는 파일이어도
-# CLAUDE.md 의 컴파일 줄이나 고정 커맨드로 넘어가지 않는다(설정 오류가 가려지지 않게 경고 후 통과).
+# 고정 커맨드로 넘어가지 않는다(설정 오류가 가려지지 않게 경고 후 통과).
 # compile_status 키가 없으면 verified 로 본다. 값이 하나가 아닌 파일(빈 파일, 값 뒤가 잘린 파일)은 읽기 실패로 본다.
 # 공백뿐인지는 jq 정규식 없이 본다(공백·탭·LF·CR).
 # 커맨드는 한 줄이다. 공백뿐이 아닌 값에 줄바꿈(LF·CR)이 있으면 쓰지 않는다.
-harness=
 if [ -e ./.claude/harness.json ]; then
-  harness=1
   if ! kind=$(jq -rs '
     if length != 1 then "unreadable"
     else .[0]
@@ -86,66 +78,15 @@ if [ -e ./.claude/harness.json ]; then
       ;;
   esac
 fi
-if [ -z "$harness" ] && [ -f ./CLAUDE.md ]; then
-  cr=$(printf '\r')
-  n=0
-  fourth=
-  while IFS= read -r line || [ -n "$line" ]; do
-    line=${line%"$cr"}
-    if [ "$state" -eq 0 ]; then
-      if [ "$line" = '## 명령어' ]; then
-        state=1
-      fi
-      continue
-    fi
-    case $line in
-      '```'*)
-        if [ "$state" -eq 2 ]; then
-          state=3
-          break
-        fi
-        state=2
-        ;;
-      '## '*)
-        break
-        ;;
-      *)
-        if [ "$state" -eq 2 ]; then
-          line=${line#"${line%%[![:space:]]*}"}
-          line=${line%"${line##*[![:space:]]}"}
-          if [ -n "$line" ]; then
-            n=$((n + 1))
-            if [ "$n" -eq 4 ]; then
-              fourth=$line
-            fi
-          fi
-        fi
-        ;;
-    esac
-  done <./CLAUDE.md
-  if [ "$state" -eq 3 ] && [ "$n" -eq 4 ]; then
-    case $fourth in
-      '#'* | '{'*)
-        ;;
-      *)
-        compile_cmd=$fourth
-        ;;
-    esac
-  fi
-fi
-# 컴파일 줄은 줄 전체를 셸에 넘긴다(뒤 주석은 셸이 버린다).
 if [ -n "$compile_cmd" ]; then
   out=$(sh -c "$compile_cmd" 2>&1)
 elif [ -f ./gradlew ]; then
   out=$(sh ./gradlew -q compileJava compileTestJava 2>&1)
 elif [ -f ./mvnw ]; then
   out=$(sh ./mvnw -q test-compile 2>&1)
-elif [ "$state" -ge 1 ]; then
-  # `## 명령어` 절은 있는데 컴파일 줄을 못 쓰고 wrapper 도 없다. 절이 없는 프로젝트는 아래에서 말없이 통과한다.
-  echo 'compile-gate: CLAUDE.md `## 명령어`의 컴파일 줄을 읽지 못했고 gradlew·mvnw 도 없어 컴파일을 검사하지 못했습니다(통과).' >&2
-  exit 1
 else
-  exit 0
+  echo 'compile-gate: .claude/harness.json 이 없고 gradlew·mvnw 도 없어 컴파일을 검사하지 못했습니다(통과).' >&2
+  exit 1
 fi
 rc=$?
 if [ "$rc" -eq 0 ]; then

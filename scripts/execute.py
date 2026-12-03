@@ -807,6 +807,11 @@ class StepExecutor:
         claude_md = ROOT / "CLAUDE.md"
         if claude_md.exists():
             sections.append(f"## 프로젝트 규칙 (CLAUDE.md)\n\n{claude_md.read_text()}")
+        # 실행·테스트·컴파일 커맨드는 이 파일에만 있다 — 값을 고르지 않고 원문 그대로 한 번 싣는다.
+        spec_file = ROOT / self.SPEC_FILE
+        if spec_file.is_file():
+            spec_text = spec_file.read_text(encoding="utf-8").rstrip("\n")
+            sections.append(f"## 커맨드 ({self.SPEC_FILE})\n\n```json\n{spec_text}\n```")
         docs_dir = ROOT / "docs"
         if docs_dir.is_dir():
             for doc in sorted(docs_dir.glob("*.md")):
@@ -814,55 +819,16 @@ class StepExecutor:
         return "\n\n---\n\n".join(sections) if sections else ""
 
     def _load_build_command(self) -> str:
-        """CLAUDE.md `## 명령어` 코드 블록의 둘째 줄(실행·빌드·테스트·컴파일 순)을 빌드 커맨드로 꺼낸다.
+        """`.claude/harness.json` 의 빌드 커맨드를 꺼낸다(검사는 _load_build_command_from_spec).
 
-        줄 전체를 셸에 넘긴다(뒤 주석은 셸이 버린다). 표시·placeholder 판정은 셸 문법을 해석하지 않고
-        줄 전체 문자열에서 찾는다 — 따옴표 안에 있어도 거부하는 쪽(안전한 쪽)으로 틀린다.
+        파일이 없으면 멈춘다 — CLAUDE.md 의 옛 커맨드 블록은 있어도, 채워져 있어도 읽지 않는다.
         """
         spec_file = Path(self._root) / self.SPEC_FILE
         if spec_file.exists():
-            # 파일이 있으면 그것만 쓴다 — 잘못돼도 옛 블록으로 넘어가지 않는다(설정 오류가 가려지지 않게).
             return self._load_build_command_from_spec(spec_file)
-
-        def stop(reason: str):
-            print(f"  ERROR: CLAUDE.md 빌드 커맨드를 쓸 수 없다 — {reason}")
-            print(f"  /bootstrap 을 먼저 실행하라.")
-            sys.exit(1)
-
-        claude_md = Path(self._root) / "CLAUDE.md"
-        if not claude_md.exists():
-            stop("CLAUDE.md 가 없다")
-        lines = claude_md.read_text(encoding="utf-8").splitlines()
-        if "## 명령어" not in lines:
-            stop("`## 명령어` 절이 없다")
-
-        block, inside, closed = [], False, False
-        for line in lines[lines.index("## 명령어") + 1:]:
-            if line.startswith("```"):
-                if inside:
-                    closed = True
-                    break
-                inside = True
-            elif line.startswith("## "):
-                break
-            elif inside and line.strip():
-                block.append(line.strip())
-        if not closed:
-            stop("`## 명령어` 의 코드 블록이 없거나 닫히지 않았다")
-        if len(block) != 4:
-            stop(f"코드 블록 줄이 4개(실행·빌드·테스트·컴파일)가 아니다: {len(block)}개")
-
-        line = block[1]
-        if line.startswith("#"):
-            stop(f"커맨드 없이 주석만 있다: {line}")
-        if re.search(r"\{[가-힣 ]+\}", line):
-            stop(f"placeholder 그대로다: {line}")
-        if "미검증" in line:
-            stop(f"`미검증` 표시가 있다: {line}")
-        if "테스트 미실행" in line:
-            print(f"  WARN: 빌드 줄에 `테스트 미실행` 표시가 있다 — AC 빌드는 테스트를 돌리지 않는다: {line}")
-            self._build_runs_tests = False
-        return line
+        print(f"  ERROR: {self.SPEC_FILE} 이 없다 — 빌드 커맨드를 읽을 수 없다.")
+        print("  CLAUDE.md 의 `## 명령어` 블록은 더 읽지 않는다. /bootstrap 을 실행하거나 README 「커맨드 데이터 파일」 꼴로 직접 만들어 커밋하라.")
+        sys.exit(1)
 
     SPEC_FILE = ".claude/harness.json"
     BUILD_STATUSES = ("verified", "unverified", "no-tests")
@@ -879,6 +845,8 @@ class StepExecutor:
 
         try:
             spec = json.loads(spec_file.read_text(encoding="utf-8"))
+        except OSError as e:  # 디렉터리·읽기 권한 없음
+            stop(f"파일을 읽을 수 없다: {e}")
         except ValueError as e:
             stop(f"JSON 으로 읽을 수 없다: {e}")
         if not isinstance(spec, dict):

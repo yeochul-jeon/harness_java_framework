@@ -65,6 +65,12 @@ reason_has() {
 args_are() {
   if [ "$(cat "$2" 2>/dev/null)" = "$3" ]; then ok "$1 인자 「$3」"; else ng "$1 인자 기대 「$3」 실제 「$(cat "$2" 2>/dev/null)」"; fi
 }
+# stderr 가 정확히 그 한 줄인지
+err_is() {
+  if [ "$(cat "$TMP/err")" = "$2" ]; then ok "$1-stderr 「$2」 한 줄"; else ng "$1-stderr 기대 「$2」 실제 「$(cat "$TMP/err")」"; fi
+}
+# .claude/harness.json 도 wrapper 도 없을 때의 경고(전문)
+NO_SOURCE='compile-gate: .claude/harness.json 이 없고 gradlew·mvnw 도 없어 컴파일을 검사하지 못했습니다(통과).'
 
 # 가짜 프로젝트 디렉터리를 만든다. 대상 루트에 훅 스크립트가 있으면 같은 상대 경로로 복사한다.
 # (스크립트가 없는 판은 settings.json 의 인라인 커맨드만으로 돈다)
@@ -148,12 +154,13 @@ else
   ng 'e 시험 준비 실패'
 fi
 
-# f: wrapper 없음 → 통과
+# f: harness.json·wrapper 없음 → 경고 후 통과
 d="$TMP/f"
 if new_proj "$d"; then
   stop_json "$d" false
   run_same "$d"
-  check f 0 'wrapper 없음 → 통과'
+  check f 1 'harness.json·wrapper 없음 → 경고 후 통과'
+  err_is f "$NO_SOURCE"
   out_empty f
 else
   ng 'f 시험 준비 실패'
@@ -291,162 +298,14 @@ else
   out_empty v
 fi
 
-# x*: CLAUDE.md `## 명령어` 코드 블록의 넷째 줄(컴파일)을 읽어 돌린다.
 # make_md <프로젝트> : stdin 을 코드 블록 내용으로 하는 CLAUDE.md 를 만든다.
 make_md() {
   { printf '%s\n\n%s\n\n%s\n' '# 프로젝트' '## 명령어' '```'; cat; printf '%s\n' '```'; } >"$1/CLAUDE.md"
 }
 
-# xa: 컴파일 줄 성공 → 통과. 그 줄이 실행되고, gradlew 가 있어도 부르지 않는다.
-d="$TMP/xa"
-if new_proj "$d" && make_wrapper "$d/gradlew" 1 && make_md "$d" <<'EOF'
-echo run >./run.called
-echo build >./build.called
-echo test >./test.called
-echo 'COMPILE-OUT'; echo ok >./compile.called
-EOF
-then
-  stop_json "$d" false
-  run_same "$d"
-  check xa 0 '컴파일 줄 rc 0 → 통과'
-  out_empty xa
-  err_empty xa
-  called xa "$d/compile.called" '컴파일 줄'
-  not_called xa "$d/gradlew.called" gradlew
-  not_called xa "$d/run.called" '실행 줄'
-  not_called xa "$d/build.called" '빌드 줄'
-  not_called xa "$d/test.called" '테스트 줄'
-else
-  ng 'xa 시험 준비 실패'
-fi
-
-# xb: 컴파일 줄 실패 → 차단, 그 커맨드의 출력이 reason 에. gradlew 는 부르지 않는다.
-d="$TMP/xb"
-if new_proj "$d" && make_wrapper "$d/gradlew" 0 && make_md "$d" <<'EOF'
-echo run
-echo build
-echo test
-echo 'CL-OUT: Bar.java:9: error'; echo 'CL-ERR: FAILED' >&2; exit 3
-EOF
-then
-  stop_json "$d" false
-  run_same "$d"
-  blocked xb '컴파일 줄 rc 3 → 차단'
-  reason_has xb 'CL-OUT: Bar.java:9: error'
-  reason_has xb 'CL-ERR: FAILED'
-  reason_has xb '종료 코드 3'
-  not_called xb "$d/gradlew.called" gradlew
-else
-  ng 'xb 시험 준비 실패'
-fi
-
-# xc: 줄 끝 주석이 붙어도 실행된다(주석은 셸이 버린다)
-d="$TMP/xc"
-if new_proj "$d" && make_wrapper "$d/gradlew" 1 && make_md "$d" <<'EOF'
-echo run
-echo build  # 테스트 미실행
-echo test
-echo ok >./compile.called  # 테스트 미실행
-EOF
-then
-  stop_json "$d" false
-  run_same "$d"
-  check xc 0 '줄 끝 주석 → 통과'
-  out_empty xc
-  called xc "$d/compile.called" '컴파일 줄'
-  args_are xc "$d/compile.called" 'ok'
-  not_called xc "$d/gradlew.called" gradlew
-else
-  ng 'xc 시험 준비 실패'
-fi
-
-# xd, xe: wrapper 가 없고 컴파일 줄만 있는 프로젝트 → 그 줄로 검사한다
-d="$TMP/xd"
-if new_proj "$d" && make_md "$d" <<'EOF'
-echo run
-echo build
-echo test
-echo 'CL-OUT: no wrapper'; exit 1
-EOF
-then
-  stop_json "$d" false
-  run_same "$d"
-  blocked xd 'wrapper 없음 + 컴파일 줄 rc 1 → 차단'
-  reason_has xd 'CL-OUT: no wrapper'
-else
-  ng 'xd 시험 준비 실패'
-fi
-d="$TMP/xe"
-if new_proj "$d" && make_md "$d" <<'EOF'
-echo run
-echo build
-echo test
-echo ok >./compile.called
-EOF
-then
-  stop_json "$d" false
-  run_same "$d"
-  check xe 0 'wrapper 없음 + 컴파일 줄 rc 0 → 통과'
-  out_empty xe
-  called xe "$d/compile.called" '컴파일 줄'
-else
-  ng 'xe 시험 준비 실패'
-fi
-
-# xf: 블록 안의 빈 줄·공백뿐인 줄은 세지 않고, 줄 앞뒤 공백(탭 포함)은 뗀다
-d="$TMP/xf"
-if new_proj "$d" && make_wrapper "$d/gradlew" 1 \
-  && printf '%s\n' 'echo run' '' '  echo build' '   ' 'echo test' "$(printf ' \t')echo ok >./compile.called$(printf ' \t') " | make_md "$d"
-then
-  stop_json "$d" false
-  run_same "$d"
-  check xf 0 '빈 줄·들여쓰기가 섞인 4줄 → 통과'
-  called xf "$d/compile.called" '컴파일 줄'
-  not_called xf "$d/gradlew.called" gradlew
-else
-  ng 'xf 시험 준비 실패'
-fi
-
-# xg: 컴파일 줄도 CLAUDE_PROJECT_DIR 의 CLAUDE.md 를 읽어 그 디렉터리에서 돌린다
-d="$TMP/xg"
-if new_proj "$d" && mkdir "$TMP/xg-proc" && make_md "$d" <<'EOF' && make_md "$TMP/xg-proc" <<'EOF2'
-echo run
-echo build
-echo test
-echo root >./compile.called
-EOF
-echo run
-echo build
-echo test
-echo proc >./compile.called
-EOF2
-then
-  stop_json "$TMP/xg-proc" false
-  run_hook "$d" "$TMP/xg-proc"
-  check xg 0 'CLAUDE_PROJECT_DIR 에서 컴파일 줄 실행'
-  args_are xg "$d/compile.called" 'root'
-  not_called xg "$TMP/xg-proc/compile.called" '프로세스 작업 디렉터리의 컴파일 줄'
-else
-  ng 'xg 시험 준비 실패'
-fi
-
-# xh: 줄 끝이 CRLF 인 CLAUDE.md, 마지막 줄 뒤에 개행이 없어도 읽는다
-d="$TMP/xh"
-if new_proj "$d" && make_wrapper "$d/gradlew" 1 \
-  && printf '## 명령어\r\n```\r\necho run\r\necho build\r\necho test\r\necho ok >./compile.called\r\n```' >"$d/CLAUDE.md"; then
-  stop_json "$d" false
-  run_same "$d"
-  check xh 0 'CRLF + 끝 개행 없음 → 통과'
-  args_are xh "$d/compile.called" 'ok'
-  not_called xh "$d/gradlew.called" gradlew
-else
-  ng 'xh 시험 준비 실패'
-fi
-
-# y*: 컴파일 줄을 쓸 수 없으면 고정 동작(gradlew → mvnw → 없으면 통과)을 쓴다.
-# case_fixed <이름> <설명> [nomd|warn] : stdin 을 CLAUDE.md 전체로 쓴다(nomd 면 CLAUDE.md 를 만들지 않는다).
-#   warn 은 `## 명령어` 절이 있는 fixture 다. wrapper 도 없으면 말없이 통과하지 않고 경고 후 통과(exit 1)한다.
-#   fixture 에서 잘못 읽으면 실행될 줄은 ./compile.called 를 남긴다.
+# x*, y*: .claude/harness.json 이 없으면 CLAUDE.md 유무·내용과 무관하게 고정 동작(gradlew → mvnw → 없으면 경고 후 통과)을 쓴다.
+# case_fixed <이름> <설명> [nomd] : stdin 을 CLAUDE.md 전체로 쓴다(nomd 면 CLAUDE.md 를 만들지 않는다).
+#   fixture 에서 CLAUDE.md 를 읽으면 실행될 줄은 ./compile.called 를 남긴다.
 case_fixed() {
   cat >"$TMP/md"
   for w in gradlew mvnw none; do
@@ -460,18 +319,27 @@ case_fixed() {
       blocked "$1-$w" "$2 + $w rc 1 → 차단"
       reason_has "$1-$w" 'FAKE-ERR: BUILD FAILED'
       called "$1-$w" "$d/$w.called" "$w"
-    elif [ "$3" = warn ]; then
+    else
       check "$1-$w" 1 "$2 + wrapper 없음 → 경고 후 통과"
       out_empty "$1-$w"
-      err_has "$1-$w" '컴파일 줄을 읽지 못했고 gradlew·mvnw 도 없어 컴파일을 검사하지 못했습니다'
-    else
-      check "$1-$w" 0 "$2 + wrapper 없음 → 통과"
-      out_empty "$1-$w"
-      err_empty "$1-$w"
+      err_is "$1-$w" "$NO_SOURCE"
     fi
     not_called "$1-$w" "$d/compile.called" '컴파일 줄'
   done
 }
+# xa: 4줄 블록이 채워져 있어도 넷째 줄을 실행하지 않는다
+case_fixed xa '채워진 4줄 블록' <<'EOF'
+# 프로젝트
+
+## 명령어
+
+```
+echo run >./compile.called
+echo build >./compile.called
+echo test >./compile.called
+echo ok >./compile.called
+```
+EOF
 case_fixed ya 'CLAUDE.md 없음' nomd </dev/null
 case_fixed yb '`## 명령어` 절 없음' <<'EOF'
 # 프로젝트
@@ -495,7 +363,7 @@ echo test
 echo ok >./compile.called
 ```
 EOF
-case_fixed yd '코드 블록 없음' warn <<'EOF'
+case_fixed yd '코드 블록 없음' <<'EOF'
 ## 명령어
 
 echo run
@@ -503,7 +371,7 @@ echo build
 echo test
 echo ok >./compile.called
 EOF
-case_fixed ye '코드 블록이 다음 절에 있음' warn <<'EOF'
+case_fixed ye '코드 블록이 다음 절에 있음' <<'EOF'
 ## 명령어
 
 커맨드는 아래 절에 있다.
@@ -517,7 +385,7 @@ echo test
 echo ok >./compile.called
 ```
 EOF
-case_fixed yf '코드 블록이 닫히지 않음' warn <<'EOF'
+case_fixed yf '코드 블록이 닫히지 않음' <<'EOF'
 ## 명령어
 
 ```
@@ -526,7 +394,7 @@ echo build
 echo test
 echo ok >./compile.called
 EOF
-case_fixed yg '블록 3줄' warn <<'EOF'
+case_fixed yg '블록 3줄' <<'EOF'
 ## 명령어
 
 ```
@@ -535,7 +403,7 @@ echo build
 echo ok >./compile.called
 ```
 EOF
-case_fixed yh '블록 5줄' warn <<'EOF'
+case_fixed yh '블록 5줄' <<'EOF'
 ## 명령어
 
 ```
@@ -546,7 +414,7 @@ echo ok >./compile.called
 echo ok >./compile.called
 ```
 EOF
-case_fixed yi 'placeholder' warn <<'EOF'
+case_fixed yi 'placeholder' <<'EOF'
 ## 명령어
 
 ```
@@ -556,7 +424,7 @@ case_fixed yi 'placeholder' warn <<'EOF'
 {컴파일}    # 예: echo ok >./compile.called
 ```
 EOF
-case_fixed yj '`#` 로 시작' warn <<'EOF'
+case_fixed yj '`#` 로 시작' <<'EOF'
 ## 명령어
 
 ```
@@ -567,8 +435,8 @@ echo test
 ```
 EOF
 printf '%s\n' '## 명령어' '' '```' 'echo run' 'echo build' 'echo test' '   ' '```' >"$TMP/yk.md"
-case_fixed yk '넷째 줄이 공백뿐' warn <"$TMP/yk.md"
-case_fixed ym '첫 코드 블록은 비고 둘째 블록이 4줄' warn <<'EOF'
+case_fixed yk '넷째 줄이 공백뿐' <"$TMP/yk.md"
+case_fixed ym '첫 코드 블록은 비고 둘째 블록이 4줄' <<'EOF'
 ## 명령어
 
 ```

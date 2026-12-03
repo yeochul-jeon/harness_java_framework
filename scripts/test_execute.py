@@ -87,7 +87,7 @@ def executor(tmp_project, phase_dir):
     inst._phase_dir_name = "ABC-1234"
     inst._index_file = phase_dir / "index.json"
     inst._top_index_file = tmp_project / "phases" / "index.json"
-    inst._build_cmd = "./gradlew build"  # run() 이 CLAUDE.md 에서 읽어 두는 값 — 머리말이 이 값을 보인다
+    inst._build_cmd = "./gradlew build"  # run() 이 .claude/harness.json 에서 읽어 두는 값 — 머리말이 이 값을 보인다
     return inst
 
 
@@ -193,6 +193,42 @@ class TestLoadGuardrails:
             inst = ex.StepExecutor.__new__(ex.StepExecutor)
             result = inst._load_guardrails()
         assert result == ""
+
+    # --- .claude/harness.json 원문 구획 ---
+
+    SPEC_HEAD = "## 커맨드 (.claude/harness.json)"
+    # 손으로 맞춘 공백·키 순서 — 다시 직렬화하면 달라진다. 끝 줄바꿈 둘은 떼어야 한다.
+    SPEC_RAW = '{ "commands" : {"build":"./gradlew build",   "test": "./gradlew test"},\n  "build_status":"verified" }\n\n'
+
+    def _write_spec(self, tmp_project):
+        p = tmp_project / ".claude" / "harness.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(self.SPEC_RAW, encoding="utf-8")
+
+    def _section(self):
+        return f"{self.SPEC_HEAD}\n\n```json\n{self.SPEC_RAW.rstrip(chr(10))}\n```"
+
+    def test_spec_section_once_between_claude_md_and_docs(self, executor, tmp_project):
+        self._write_spec(tmp_project)
+        with patch.object(ex, "ROOT", tmp_project):
+            result = executor._load_guardrails()
+        assert result.count(self.SPEC_HEAD) == 1, result
+        assert result.count(self.SPEC_RAW.rstrip("\n")) == 1, result
+        assert self._section() in result, result
+        assert self._section() + "\n\n---\n\n## arch" in result, result
+        assert result.index("## 프로젝트 규칙 (CLAUDE.md)") < result.index(self.SPEC_HEAD) < result.index("## arch")
+
+    def test_spec_section_without_claude_md(self, executor, tmp_project):
+        (tmp_project / "CLAUDE.md").unlink()
+        self._write_spec(tmp_project)
+        with patch.object(ex, "ROOT", tmp_project):
+            result = executor._load_guardrails()
+        assert result.startswith(self._section() + "\n\n---\n\n## arch"), result
+
+    def test_no_spec_section_when_file_absent(self, executor, tmp_project):
+        with patch.object(ex, "ROOT", tmp_project):
+            result = executor._load_guardrails()
+        assert "## 커맨드" not in result and "harness.json" not in result
 
 
 # ---------------------------------------------------------------------------
@@ -770,7 +806,7 @@ class TestGitConfig:
 
 
 # ---------------------------------------------------------------------------
-# AC 빌드 게이트 — CLAUDE.md `## 명령어` 빌드 줄을 세션 뒤 직접 실행
+# AC 빌드 게이트 — .claude/harness.json 의 빌드 커맨드를 세션 뒤 직접 실행
 # ---------------------------------------------------------------------------
 
 import signal
@@ -822,96 +858,37 @@ def _kill_quietly(pid):
         pass
 
 
+MISSING_SPEC_OUT = (
+    "  ERROR: .claude/harness.json 이 없다 — 빌드 커맨드를 읽을 수 없다.\n"
+    "  CLAUDE.md 의 `## 명령어` 블록은 더 읽지 않는다. /bootstrap 을 실행하거나 README 「커맨드 데이터 파일」 꼴로 직접 만들어 커밋하라.\n"
+)
+
+
 class TestLoadBuildCommand:
-    def _load(self, executor, tmp_project, block_lines, close_fence=True):
-        (tmp_project / "CLAUDE.md").write_text(_commands_md(block_lines, close_fence))
-        return executor._load_build_command()
+    """빌드 커맨드는 .claude/harness.json 에서만 읽는다. 파일이 없으면 CLAUDE.md 가 어떻든 두 줄을 찍고 멈춘다."""
 
-    def _exits(self, executor, tmp_project, block_lines, close_fence=True):
-        with pytest.raises(SystemExit) as e:
-            self._load(executor, tmp_project, block_lines, close_fence)
-        assert e.value.code == 1
-
-    def test_returns_whole_second_line(self, executor, tmp_project):
-        assert self._load(executor, tmp_project, FILLED) == FILLED[1].strip()
-
-    def test_line_without_comment(self, executor, tmp_project):
-        lines = ["./gradlew bootRun", "./gradlew build", "./gradlew test", "./gradlew compileJava"]
-        assert self._load(executor, tmp_project, lines) == "./gradlew build"
-
-    def test_template_placeholder_exits(self, executor, tmp_project):
-        self._exits(executor, tmp_project, [
-            "{실행}      # 예: ./gradlew bootRun",
-            "{빌드}      # 예: ./gradlew build",
-            "{테스트}    # 예: ./gradlew test",
-            "{컴파일}    # 예: ./gradlew compileJava",
-        ])
-
-    def test_placeholder_with_flag_exits(self, executor, tmp_project):
-        lines = list(FILLED)
-        lines[1] = "{빌드} --offline   # 빌드"
-        self._exits(executor, tmp_project, lines)
-
-    def test_shell_group_is_not_placeholder(self, executor, tmp_project):
-        lines = list(FILLED)
-        lines[1] = "{ ./gradlew build; }   # 빌드"
-        assert self._load(executor, tmp_project, lines) == lines[1]
-
-    def test_unverified_anywhere_exits(self, executor, tmp_project):
-        lines = list(FILLED)
-        lines[1] = "true;# 미검증"
-        self._exits(executor, tmp_project, lines)
-
-    def test_unverified_inside_quotes_exits(self, executor, tmp_project):
-        lines = list(FILLED)
-        lines[1] = "./gradlew build -Pnote='a # 미검증'"
-        self._exits(executor, tmp_project, lines)
-
-    def test_json_braces_are_not_placeholder(self, executor, tmp_project):
-        lines = list(FILLED)
-        lines[1] = "./gradlew build -Pmetadata='{\"ci\":true}'   # 빌드"
-        assert self._load(executor, tmp_project, lines) == lines[1]
-
-    def test_dollar_brace_is_not_placeholder(self, executor, tmp_project):
-        lines = list(FILLED)
-        lines[1] = "${MVN:-sh ./mvnw} verify   # 빌드"
-        assert self._load(executor, tmp_project, lines) == lines[1]
-
-    def test_placeholder_in_comment_exits(self, executor, tmp_project):
-        lines = list(FILLED)
-        lines[1] = "./gradlew build   # {빌드} 아직 안 채움"
-        self._exits(executor, tmp_project, lines)
-
-    def test_comment_only_line_exits(self, executor, tmp_project, capsys):
-        # `미검증`·placeholder 가 없는 주석 줄 — 다른 분기가 대신 잡지 못하게 한다.
-        lines = list(FILLED)
-        lines[1] = "# ./gradlew build"
-        self._exits(executor, tmp_project, lines)
-        assert "주석만" in capsys.readouterr().out
-
-    def test_unverified_mark_exits(self, executor, tmp_project, capsys):
-        lines = list(FILLED)
-        lines[1] = "./mvnw verify   # 미검증 — 기존 실패 있음"
-        self._exits(executor, tmp_project, lines)
-        assert "미검증" in capsys.readouterr().out
-
-    def test_tests_not_run_warns(self, executor, tmp_project, capsys):
-        lines = list(FILLED)
-        lines[1] = "sh ./mvnw verify   # 빌드 — 검증됨. 주의: 테스트 미실행"
-        assert self._load(executor, tmp_project, lines) == lines[1]
-        assert "테스트 미실행" in capsys.readouterr().out
-
-    def test_missing_section_exits(self, executor, tmp_project):
-        (tmp_project / "CLAUDE.md").write_text("# Rules\n- rule one\n")
+    def _exits(self, executor, capsys):
         with pytest.raises(SystemExit) as e:
             executor._load_build_command()
         assert e.value.code == 1
+        return capsys.readouterr().out
 
-    def test_wrong_line_count_exits(self, executor, tmp_project):
-        self._exits(executor, tmp_project, FILLED[:3])
+    def test_no_file_no_claude_md_exits(self, executor, tmp_project, capsys):
+        (tmp_project / "CLAUDE.md").unlink()
+        assert self._exits(executor, capsys) == MISSING_SPEC_OUT
 
-    def test_unclosed_fence_exits(self, executor, tmp_project):
-        self._exits(executor, tmp_project, FILLED, close_fence=False)
+    def test_no_file_filled_block_not_used(self, executor, tmp_project, capsys):
+        (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))
+        assert self._exits(executor, capsys) == MISSING_SPEC_OUT
+        assert executor._build_runs_tests is True and executor._check_cmd is None
+
+    def test_directory_in_place_of_file_exits(self, executor, tmp_project, capsys):
+        (tmp_project / ".claude" / "harness.json").mkdir(parents=True)
+        out = self._exits(executor, capsys)  # IsADirectoryError 가 새어 나오면 SystemExit 가 아니라 실패한다
+        lines = out.splitlines()
+        assert len(lines) == 2, out
+        assert lines[0].startswith("  ERROR: .claude/harness.json 빌드 커맨드를 쓸 수 없다 — 파일을 읽을 수 없다: "), out
+        assert lines[1] == "  /bootstrap 을 먼저 실행하라."
 
 
 class TestRunBuild:
@@ -3330,7 +3307,9 @@ class TestLineBufferedStdout:
             'touch "$HOLD_DIR/build-started"\n'
             'i=0; while [ ! -f "$HOLD_DIR/release" ] && [ $i -lt 750 ]; do sleep 0.02; i=$((i+1)); done\n'
             '[ -f "$HOLD_DIR/release" ]\n')  # release 없이 상한에 닿으면 빌드 실패 — 끝난 뒤 읽은 줄을 early 로 보지 않게.
-        (root / "CLAUDE.md").write_text("# Rules\n\n## 명령어\n\n```\ntrue\nsh hold.sh\ntrue\ntrue\n```\n")
+        (root / "CLAUDE.md").write_text("# Rules\n")
+        (root / ".claude").mkdir()
+        (root / ".claude" / "harness.json").write_text(json.dumps({"commands": {"build": "sh hold.sh"}}))
         pdir = root / "phases" / "p"
         pdir.mkdir(parents=True)
         (pdir / "index.json").write_text(json.dumps({"project": "T", "phase": "p", "steps": [
@@ -3415,8 +3394,8 @@ class TestStartOnRunBranch:
     BRANCH = "feature/ABC-1234"
 
     @staticmethod
-    def _repo(tmp_project, monkeypatch, build="true"):
-        _write(tmp_project, "CLAUDE.md", _commands_md(["true", build, "true", "true"]))
+    def _repo(tmp_project, monkeypatch, build="true", **fields):
+        TestHarnessJsonBuildCommand._write_json(tmp_project, TestHarnessJsonBuildCommand._spec(build=build, **fields))
         return _git_init(tmp_project, monkeypatch, ".")
 
     @staticmethod
@@ -3467,11 +3446,12 @@ class TestStartOnRunBranch:
 
     # --- 2건: 새 브랜치는 시작 전 검사 뒤에 만든다 ---
 
-    def test_new_branch_unverified_build_stops_without_branch(self, executor, tmp_project, monkeypatch, capsys):  # (가)
-        g = self._repo(tmp_project, monkeypatch, build="./gradlew build  # 미검증")
+    def test_new_branch_no_spec_file_stops_without_branch(self, executor, tmp_project, monkeypatch, capsys):  # (가)
+        _write(tmp_project, "CLAUDE.md", _commands_md(["true", "true", "true", "true"]))  # 채워진 옛 블록은 쓰지 않는다
+        g = _git_init(tmp_project, monkeypatch, ".")
         assert self._run(executor) == 1
         out = capsys.readouterr().out
-        assert "ERROR: CLAUDE.md 빌드 커맨드를 쓸 수 없다 — `미검증` 표시가 있다" in out
+        assert MISSING_SPEC_OUT in out
         assert "Branch:" not in out
         self._no_branch(g)
 
@@ -3485,31 +3465,46 @@ class TestStartOnRunBranch:
 
     def test_new_branch_blocked_wins_over_unverified(self, executor, tmp_project, monkeypatch, capsys):  # (다)
         self._block_step2(executor)
-        g = self._repo(tmp_project, monkeypatch, build="./gradlew build  # 미검증")
+        g = self._repo(tmp_project, monkeypatch, build_status="unverified")
         assert self._run(executor) == 2
         out = capsys.readouterr().out
-        assert "⏸ Step 2 (ui) blocked." in out and "미검증" not in out
+        assert "⏸ Step 2 (ui) blocked." in out and "빌드 커맨드를 쓸 수 없다" not in out
         self._no_branch(g)
 
     def test_existing_branch_checked_after_switch(self, executor, tmp_project, monkeypatch, capsys):  # (라)
         g = self._repo(tmp_project, monkeypatch)
         g("checkout", "-q", "-b", self.BRANCH)
-        _write(tmp_project, "CLAUDE.md", _commands_md(["true", "./gradlew build  # 미검증", "true", "true"]))
+        TestHarnessJsonBuildCommand._write_json(tmp_project, TestHarnessJsonBuildCommand._spec(build_status="unverified"))
         g("commit", "-qam", "unverified on branch")
         g("checkout", "-q", "main")
         assert self._run(executor) == 1
         out = capsys.readouterr().out
-        assert out.index(f"Branch: {self.BRANCH}") < out.index("ERROR: CLAUDE.md 빌드 커맨드를 쓸 수 없다")
+        assert out.index(f"Branch: {self.BRANCH}") < out.index("ERROR: .claude/harness.json 빌드 커맨드를 쓸 수 없다")
+        assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == self.BRANCH
+
+    def test_existing_branch_without_spec_file_stops(self, executor, tmp_project, monkeypatch, capsys):
+        # 기본 브랜치에는 파일이 있고, 전환할 실행 브랜치에서는 지웠다 — 채워진 옛 블록만 남아 있어도 쓰지 않는다.
+        g = self._repo(tmp_project, monkeypatch)
+        g("checkout", "-q", "-b", self.BRANCH)
+        g("rm", "-q", ".claude/harness.json")
+        _write(tmp_project, "CLAUDE.md", _commands_md(["true", "true", "true", "true"]))
+        g("commit", "-qam", "spec file removed on branch")
+        g("checkout", "-q", "main")
+        assert (tmp_project / ".claude" / "harness.json").is_file()
+        assert self._run(executor) == 1
+        out = capsys.readouterr().out
+        assert MISSING_SPEC_OUT in out
+        assert out.index(f"Branch: {self.BRANCH}") < out.index(MISSING_SPEC_OUT)
         assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == self.BRANCH
 
     def test_new_branch_created_after_checks_warn_once(self, executor, tmp_project, monkeypatch, capsys):  # (마)
-        g = self._repo(tmp_project, monkeypatch, build="true  # 테스트 미실행")
+        g = self._repo(tmp_project, monkeypatch, build_status="no-tests")
         assert self._run(executor) == 0
         out = capsys.readouterr().out
-        assert out.count("WARN: 빌드 줄에 `테스트 미실행` 표시가 있다") == 1, out
+        assert out.count("WARN: .claude/harness.json 의 build_status 가 `no-tests` 다") == 1, out
         assert f"Branch: {self.BRANCH}" in out
         assert g("rev-parse", "--abbrev-ref", "HEAD").strip() == self.BRANCH
-        assert executor._build_cmd == "true  # 테스트 미실행"
+        assert executor._build_cmd == "true"
 
     # --- 같은 이름의 태그 ---
 
@@ -3649,7 +3644,7 @@ class TestBuildCommandInPrompt:
 
 
 class TestHarnessJsonBuildCommand:
-    """.claude/harness.json 이 있으면 그 파일의 commands.build·build_status 만 쓴다. 없으면 CLAUDE.md 블록 그대로."""
+    """.claude/harness.json 의 commands.build·build_status 만 쓴다. 잘못돼도 CLAUDE.md 블록으로 넘어가지 않는다."""
 
     NAME = ".claude/harness.json"
 
@@ -3757,11 +3752,27 @@ class TestHarnessJsonBuildCommand:
         self._write_json(tmp_project, self._spec(build="# ./gradlew build"))
         self._exits(executor, capsys)
 
+    @pytest.mark.parametrize("build", [
+        "${MVN:-sh ./mvnw} verify",
+        "{ ./gradlew build; }",
+        "./gradlew build -Pmetadata='{\"ci\":true}'",
+    ], ids=["dollar-brace", "shell-group", "json-braces"])
+    def test_braces_not_placeholder(self, executor, tmp_project, capsys, build):
+        self._write_json(tmp_project, self._spec(build=build))
+        assert executor._load_build_command() == build
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize("build", ["{빌드} --offline", "./gradlew build # {빌드}"],
+                             ids=["with-flag", "in-comment"])
+    def test_placeholder_anywhere_exits(self, executor, tmp_project, capsys, build):
+        self._write_json(tmp_project, self._spec(build=build))
+        assert f"placeholder 그대로다: {build}" in self._exits(executor, capsys)
+
     # --- 시작 순서: 새 브랜치는 만들지 않는다 ---
 
     def test_unverified_new_branch_not_created(self, executor, tmp_project, monkeypatch, capsys):
         self._write_json(tmp_project, self._spec(build_status="unverified"))
-        g = TestStartOnRunBranch._repo(tmp_project, monkeypatch)
+        g = _git_init(tmp_project, monkeypatch, ".")
         assert TestStartOnRunBranch._run(executor) == 1
         out = capsys.readouterr().out
         assert f"ERROR: {self.NAME} 빌드 커맨드를 쓸 수 없다" in out and "Branch:" not in out
@@ -4460,17 +4471,6 @@ class TestBuildRunsTestsFlag:
     def test_default_is_true(self, executor):
         assert executor._build_runs_tests is True
 
-    @pytest.mark.parametrize("build,expected", [
-        ("sh ./mvnw verify   # 빌드 — 검증됨. 주의: 테스트 미실행", False),
-        (FILLED[1], True),
-    ], ids=["marked", "plain"])
-    def test_claude_md_block(self, executor, tmp_project, build, expected):
-        lines = list(FILLED)
-        lines[1] = build
-        (tmp_project / "CLAUDE.md").write_text(_commands_md(lines))
-        executor._load_build_command()
-        assert executor._build_runs_tests is expected
-
     @pytest.mark.parametrize("status,expected", [("no-tests", False), ("verified", True)])
     def test_harness_json(self, executor, tmp_project, status, expected):
         TestHarnessJsonBuildCommand._write_json(tmp_project, TestHarnessJsonBuildCommand._spec(build_status=status))
@@ -4552,11 +4552,10 @@ class TestLoadCheckCommand:
         assert executor._check_cmd is None
         assert capsys.readouterr().out == ""
 
-    def test_file_absent_no_check(self, executor, tmp_project, capsys):
+    def test_file_absent_exits_no_check(self, executor, tmp_project, capsys):
         (tmp_project / "CLAUDE.md").write_text(_commands_md(FILLED))
-        assert executor._load_build_command() == FILLED[1]
+        assert self._exits(executor, capsys) == MISSING_SPEC_OUT
         assert executor._check_cmd is None
-        assert capsys.readouterr().out == ""
 
     def test_value_read_as_is(self, executor, tmp_project, capsys):
         TestHarnessJsonBuildCommand._write_json(tmp_project, _spec_with_check("./gradlew spotlessCheck  # 형식 검사"))
@@ -4588,7 +4587,7 @@ class TestLoadCheckCommand:
 
     def test_bad_value_new_branch_not_created(self, executor, tmp_project, monkeypatch, capsys):
         TestHarnessJsonBuildCommand._write_json(tmp_project, _spec_with_check(""))
-        g = TestStartOnRunBranch._repo(tmp_project, monkeypatch)
+        g = _git_init(tmp_project, monkeypatch, ".")
         assert TestStartOnRunBranch._run(executor) == 1
         out = capsys.readouterr().out
         assert f"ERROR: {self.NAME} 검사 커맨드를 쓸 수 없다" in out and "Branch:" not in out

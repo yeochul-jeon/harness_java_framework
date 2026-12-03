@@ -19,23 +19,15 @@
 
 ## 명령어
 
-> CRITICAL: 이 섹션이 빌드·테스트 커맨드의 **단일 진실원(single source of truth)** 이다.
-> step의 Acceptance Criteria는 여기 적힌 커맨드를 그대로 쓰고, execute.py는 빌드 줄을 읽어 다시 돌린다.
-> `.claude/harness.json`이 있으면 execute.py와 Stop hook은 이 블록 대신 그 파일을 읽는다.
-> 두 곳의 값이 다르면 그 파일의 값이 쓰인다. 커맨드를 고칠 때는 두 곳을 함께 고친다.
-> 다른 커맨드를 임의로 지어내지 마라. 이 섹션이 비어 있거나 틀렸다고 판단되면
+> CRITICAL: 빌드·테스트 커맨드는 `.claude/harness.json`의 `commands`에만 있다. 그 파일이 **단일 진실원(single source of truth)** 이다.
+> step의 Acceptance Criteria는 `commands.build`를 그대로 쓰고, execute.py는 그 커맨드를 다시 돌린다.
+> Stop hook은 `commands.compile`을 돌린다.
+> 다른 커맨드를 임의로 지어내지 마라. 그 파일을 고치는 것은 `/bootstrap`과 사용자뿐이다. 파일이 없거나 값이 틀렸다고 판단되면
 > 작업을 진행하지 말고 `/bootstrap`을 실행하라고 사용자에게 알려라.
 
-```
-{실행}      # 예: ./gradlew bootRun   |  ./mvnw spring-boot:run
-{빌드}      # 예: ./gradlew build     |  ./mvnw verify
-{테스트}    # 예: ./gradlew test      |  ./mvnw test
-{컴파일}    # 예: ./gradlew compileJava compileTestJava  |  ./mvnw -q test-compile
-```
+- **`commands.build`**: step 완료 시 AC로 실행하는 전체 검증 커맨드.
+- **`commands.compile`**: 테스트를 돌리지 않는 가벼운 검증 커맨드. 작업 중 빠르게 확인할 때 쓴다.
 
-- **빌드**: step 완료 시 AC로 실행하는 전체 검증 커맨드.
-- **컴파일**: 테스트를 돌리지 않는 가벼운 검증 커맨드. 작업 중 빠르게 확인할 때 쓴다.
-  Stop hook이 이 줄을 읽어 돌린다. 줄이 placeholder거나 비어 있으면 `gradlew`가 있을 때 `sh ./gradlew -q compileJava compileTestJava`,
-  없고 `mvnw`가 있을 때 `sh ./mvnw -q test-compile`을 돌리고, 둘 다 없으면 검사하지 않는다.
+@.claude/harness.json
 
 @.claude/ratchet.md
