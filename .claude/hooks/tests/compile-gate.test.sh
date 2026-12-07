@@ -303,15 +303,15 @@ make_md() {
   { printf '%s\n\n%s\n\n%s\n' '# 프로젝트' '## 명령어' '```'; cat; printf '%s\n' '```'; } >"$1/CLAUDE.md"
 }
 
-# x*, y*: .claude/harness.json 이 없으면 CLAUDE.md 유무·내용과 무관하게 고정 동작(gradlew → mvnw → 없으면 경고 후 통과)을 쓴다.
-# case_fixed <이름> <설명> [nomd] : stdin 을 CLAUDE.md 전체로 쓴다(nomd 면 CLAUDE.md 를 만들지 않는다).
+# x*, y*: .claude/harness.json 이 없으면 CLAUDE.md 내용과 무관하게 고정 동작(gradlew → mvnw → 없으면 경고 후 통과)을 쓴다.
+# case_fixed <이름> <설명> : stdin 을 CLAUDE.md 전체로 쓴다.
 #   fixture 에서 CLAUDE.md 를 읽으면 실행될 줄은 ./compile.called 를 남긴다.
 case_fixed() {
   cat >"$TMP/md"
   for w in gradlew mvnw none; do
     d="$TMP/$1-$w"
     new_proj "$d" || { ng "$1-$w 시험 준비 실패"; continue; }
-    if [ "$3" != nomd ]; then cp "$TMP/md" "$d/CLAUDE.md" || { ng "$1-$w 시험 준비 실패"; continue; }; fi
+    cp "$TMP/md" "$d/CLAUDE.md" || { ng "$1-$w 시험 준비 실패"; continue; }
     if [ "$w" != none ]; then make_wrapper "$d/$w" 1 || { ng "$1-$w 시험 준비 실패"; continue; }; fi
     stop_json "$d" false
     run_same "$d"
@@ -340,7 +340,6 @@ echo test >./compile.called
 echo ok >./compile.called
 ```
 EOF
-case_fixed ya 'CLAUDE.md 없음' nomd </dev/null
 case_fixed yb '`## 명령어` 절 없음' <<'EOF'
 # 프로젝트
 

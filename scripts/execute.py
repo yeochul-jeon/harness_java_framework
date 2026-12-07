@@ -1278,7 +1278,7 @@ class StepExecutor:
     # --- 실행 루프 ---
 
     def _execute_single_step(self, step: dict, guardrails: str) -> bool:
-        """단일 step 실행 (재시도 포함). 완료되면 True, 실패/차단이면 False."""
+        """단일 step 실행 (재시도 포함). 완료되면 True, 실패/차단이면 sys.exit 로 끝난다."""
         step_num, step_name = step["step"], step["name"]
         # 분모도 분자와 같은 index 에서 센다 — self._total 은 브랜치 전환 전에 읽은 값이다.
         steps_now = self._read_json(self._index_file)["steps"]
@@ -1535,8 +1535,6 @@ class StepExecutor:
                           f"step 파일을 고치거나 원인을 해결한 뒤 복구 절차로 다시 실행하라.")
                 print(f"    빌드를 통과하지 않은 변경은 커밋하지 않고 작업 트리에 남겼다(git status).")
                 sys.exit(1)
-
-        return False  # unreachable
 
     def _execute_all_steps(self, guardrails: str):
         while True:

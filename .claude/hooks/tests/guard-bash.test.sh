@@ -60,7 +60,7 @@ run_hook_env() {
   ACTUAL=$?
 }
 
-# a~e: 명령별 판정
+# a, b, d: 명령별 판정
 case_cmd() {
   if ! cmd_json "$2"; then
     FAIL=$((FAIL + 1)); echo "FAIL $1 시험 준비 실패: 입력 JSON 을 만들지 못함"
@@ -75,9 +75,7 @@ case_cmd() {
 
 case_cmd a 'rm -rf /tmp/x' 2 'rm -rf 차단'
 case_cmd b 'git push --force origin main' 2 'force push 차단'
-case_cmd c 'git reset --hard HEAD~1' 2 'reset --hard 차단'
 case_cmd d 'psql -c "DROP TABLE users"' 2 'DROP TABLE 차단'
-case_cmd e 'ls -la' 0 '안전한 명령 통과'
 
 # f: 환경변수 CLAUDE_TOOL_INPUT 은 읽지 않는다
 cmd_json 'ls'

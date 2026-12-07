@@ -367,4 +367,6 @@ sh .claude/hooks/tests/guard-bash.test.sh
 sh .claude/hooks/tests/compile-gate.test.sh
 ```
 
+`python3`에 pytest가 없고 `uvx`(uv)가 설치돼 있으면 첫 줄 대신 `uvx pytest scripts/test_execute.py`로 돌린다. 여러 프로세스로 나눠 돌리려면 `uvx --with pytest-xdist pytest scripts/test_execute.py -n 8`을 쓴다(`-n` 뒤는 시험을 돌리는 워커 프로세스 수).
+
 위험 커맨드 차단 hook은 정규식을 먼저 대고, 정규식이 통과시킨 명령을 판정기(`guard_judge.py`)로 한 번 더 본다. 테이블 삭제 문구만 정규식에 맞은 명령은, `grep`·`egrep`·`fgrep`으로 시작하는 한 줄 검색이고 사례표 「읽는 법」의 꼴 조건(허용 글자, `--` 없음 등)을 모두 채울 때에 한해 막지 않는다. 조건을 채우지 못한 검색 명령은 그대로 막힌다. 테이블 삭제 문구의 두 낱말 사이에 한 줄 안의 블록 주석(`/* … */`)이 끼어도 막고, 줄바꿈으로 갈린 문구와 중첩된 블록 주석은 놓치며(사례표 P15~P18·P21·P27·P28), 낱말 사이에 주석 꼴이 든 glob 경로 명령도 막힌다(P10·P11·P22·P23). 모든 위험 명령을 막지 못한다. 놓치는 꼴, 안전한데 막는 꼴, 판정기가 해석하지 못해 경고만 내고 통과시키는 꼴은 사례표 `.claude/hooks/tests/guard-bash.cases.md` 에 있다.

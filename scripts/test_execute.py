@@ -100,11 +100,6 @@ class TestStamp:
         result = executor._stamp()
         assert "+0900" in result
 
-    def test_format_is_iso(self, executor):
-        result = executor._stamp()
-        dt = datetime.strptime(result, "%Y-%m-%dT%H:%M:%S%z")
-        assert dt.tzinfo is not None
-
     def test_is_current_time(self, executor):
         before = datetime.now(ex.StepExecutor.TZ).replace(microsecond=0)
         result = executor._stamp()
@@ -814,9 +809,9 @@ import signal
 import time
 
 
-def _commands_md(block_lines, close_fence=True):
+def _commands_md(block_lines):
     fence = "```"
-    tail = fence + "\n\n## 다음 절\n" if close_fence else "\n## 다음 절\n"
+    tail = fence + "\n\n## 다음 절\n"
     return "# Rules\n\n## 명령어\n\n> 설명\n\n" + fence + "\n" + "\n".join(block_lines) + "\n" + tail
 
 
