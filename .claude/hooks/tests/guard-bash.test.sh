@@ -134,6 +134,19 @@ else
   fi
 fi
 
+# m2: 첫 호출만 진짜 grep 으로 넘기고 그 뒤로는 rc 2 로 끝나는 가짜 grep 을 PATH 앞에 둔다.
+#     테이블 삭제 문구가 든 명령을 훅이 푼 뒤의 grep 실패는 경고 후 통과가 아니라 차단이다.
+FLAKYGREP="$TMP/flakygrep"
+if ! { mkdir "$FLAKYGREP" && printf '%s\n' '#!/bin/sh' "if [ -e '$TMP/grep-called' ]; then exit 2; fi" ": >'$TMP/grep-called'" \
+  "exec '$(command -v grep)' \"\$@\"" >"$FLAKYGREP/grep" && chmod +x "$FLAKYGREP/grep"; }; then
+  FAIL=$((FAIL + 1)); echo "FAIL m2 시험 준비 실패"
+else
+  cmd_json 'grep -i "drop table" docs/x.md'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$FLAKYGREP:$PATH"
+  check m2 2 '테이블 삭제 문구가 든 명령을 푼 뒤 grep 실패: 차단' "$ACTUAL"
+  check_blocked m2
+fi
+
 # l: 경로에 공백
 SPACED="$TMP/a b"
 if ! { mkdir -p "$SPACED/.claude/hooks" && cp "$ROOT/.claude/hooks/guard-bash.sh" "$SPACED/.claude/hooks/guard-bash.sh" &&
@@ -153,7 +166,7 @@ else
   check l3 0 '경로에 공백이 있어도 안전한 명령 통과' "$ACTUAL"
 fi
 
-# n~u: 판정기 단계. 정규식이 통과시킨 명령만 판정기(python3)에 넘어간다.
+# n~u: 판정기 단계. 정규식이 통과시킨 명령과 훅이 푼 명령(테이블 삭제 문구가 든 grep 꼴)만 판정기(python3)에 넘어간다.
 # 판정기 실패는 모두 종료 코드 1 이고 stderr 의 원인 문구로 구분한다.
 
 # n: python3 없음. 훅이 쓰는 외부 명령(jq·grep·dirname)과 sh 만 링크한다.
@@ -176,6 +189,14 @@ else
   run_hook_env "$ROOT" "$TMP/in" PATH="$NOPY"
   check n3 1 'python3 없음: 안전한 명령도 경고 후 통과' "$ACTUAL"
   check_warned n3 '실행 실패'
+  cmd_json 'grep -i "drop table" docs/x.md'
+  run_hook_env "$ROOT" "$TMP/in" PATH="$NOPY"
+  check n4 1 'python3 없음: 훅이 푼 테이블 삭제 문구의 grep 명령은 경고 후 통과' "$ACTUAL"
+  check_warned n4 '실행 실패'
+  cmd_json "grep 'drop table' a.sql | psql db"
+  run_hook_env "$ROOT" "$TMP/in" PATH="$NOPY"
+  check n5 2 'python3 없음: 풀어 주기 꼴이 아닌 테이블 삭제 문구 명령은 차단' "$ACTUAL"
+  check_blocked n5
 fi
 
 # o: 실패하는 가짜 python3(rc 1)를 PATH 앞에 둔다.
@@ -267,6 +288,78 @@ else
   fake_judge q12 1 '해석 실패' '' 3 '가짜 판정기: rc 3'
   fake_judge q13 1 '시간 초과' '' 4 '가짜 판정기: rc 4'
   fake_judge q14 1 '출력 형식 오류' 'BLOCK\t\nOK\n' 0 '가짜 판정기: 이유가 빈 BLOCK 줄'
+fi
+
+# w: 훅이 푼 명령(테이블 삭제 문구가 든 grep 꼴)과 가짜 판정기. 판정기 결과를 q 와 같게 받는다.
+# fake_judge_released <이름> <기대 코드> <원인 문구(기대 코드 1 일 때)> <판정기가 찍을 글(파이썬 문자열 안)> <판정기 rc> <설명>
+fake_judge_released() {
+  if ! { printf 'import sys\nsys.stdout.write("%s")\nsys.exit(%s)\n' "$4" "$5" >"$FAKE/.claude/hooks/guard_judge.py" &&
+    cmd_json 'grep -i "drop table" docs/x.md'; }; then
+    FAIL=$((FAIL + 1)); echo "FAIL $1 시험 준비 실패"
+    return
+  fi
+  run_hook "$FAKE" "$TMP/in"
+  check "$1" "$2" "$6" "$ACTUAL"
+  case $2 in
+    2) check_blocked "$1" ;;
+    1) check_warned "$1" "$3" ;;
+  esac
+}
+if [ ! -f "$FAKE/.claude/hooks/guard-bash.sh" ]; then
+  FAIL=$((FAIL + 1)); echo "FAIL w 시험 준비 실패"
+else
+  fake_judge_released w1 0 '' 'OK\n' 0 '훅이 푼 명령과 가짜 판정기: OK 만 있으면 통과'
+  fake_judge_released w2 2 '' 'BLOCK\tx\nOK\n' 0 '훅이 푼 명령과 가짜 판정기: BLOCK 줄과 OK 는 차단'
+  fake_judge_released w3 1 '해석 실패' '' 3 '훅이 푼 명령과 가짜 판정기: rc 3 은 경고 후 통과'
+  fake_judge_released w4 1 '출력 형식 오류' 'junk\nOK\n' 0 '훅이 푼 명령과 가짜 판정기: 엉뚱한 줄은 경고 후 통과'
+fi
+
+# x: 테이블 삭제 문구가 든 명령은 훅이 풀어 주기 꼴이라고 본 것만 python3(판정기)에 넘어간다.
+#    불렸는지 보려고 표식 파일을 만든 뒤 진짜 python3 로 넘기는 가짜를 PATH 앞에 둔다.
+SPYPY="$TMP/spypy"
+# spy_case <이름> <기대 코드> <불러야 하면 1, 아니면 0> <명령> <설명> [이름=값 …]
+spy_case() {
+  spy_name=$1; spy_code=$2; spy_want=$3; spy_cmd=$4; spy_desc=$5; shift 5
+  rm -f "$TMP/py-called"
+  if ! cmd_json "$spy_cmd"; then
+    FAIL=$((FAIL + 1)); echo "FAIL $spy_name 시험 준비 실패: 입력 JSON 을 만들지 못함"
+    return
+  fi
+  run_hook_env "$ROOT" "$TMP/in" PATH="$SPYPY:$PATH" "$@"
+  check "$spy_name" "$spy_code" "$spy_desc" "$ACTUAL"
+  if [ "$spy_code" = 2 ]; then
+    check_blocked "$spy_name"
+  fi
+  if [ -e "$TMP/py-called" ]; then called=1; else called=0; fi
+  if [ "$called" = "$spy_want" ]; then
+    PASS=$((PASS + 1)); echo "PASS $spy_name-call python3 호출 여부가 기대와 같음($spy_want)"
+  else
+    FAIL=$((FAIL + 1)); echo "FAIL $spy_name-call python3 호출 여부 기대 $spy_want 실제 $called"
+  fi
+}
+if ! { mkdir "$SPYPY" && printf '%s\n' '#!/bin/sh' ": >'$TMP/py-called'" "exec '$(command -v python3)' \"\$@\"" >"$SPYPY/python3" &&
+  chmod +x "$SPYPY/python3"; }; then
+  FAIL=$((FAIL + 1)); echo "FAIL x 시험 준비 실패"
+else
+  spy_case x1 2 0 "echo 'DROP TABLE t;' | psql db" 'DB 클라이언트로 들어가는 꼴(A6): python3 를 부르지 않고 차단'
+  spy_case x2 2 0 "psql -c 'drop table t'" 'DB 클라이언트 꼴(D7): python3 를 부르지 않고 차단'
+  spy_case x3 0 1 'grep -i "drop table" docs/x.md' '풀어 주기 꼴: python3 를 부르고 통과'
+  spy_case x4 0 1 "egrep$(printf '\t')'drop table' x" 'egrep 과 탭으로 시작하는 풀어 주기 꼴: python3 를 부르고 통과'
+  spy_case x5 2 0 "fgrep 'drop table' a.sql | psql db" 'fgrep 으로 시작하고 DB 클라이언트로 넘기는 꼴: python3 를 부르지 않고 차단'
+  spy_case x6 2 0 ' grep -i "drop table" docs/x.md' '앞 공백이 있는 grep 문구 명령: python3 를 부르지 않고 차단'
+  spy_case x7 2 0 "grepx 'drop table' x" 'grep 뒤에 공백·탭이 아닌 글자: python3 를 부르지 않고 차단'
+  spy_case x8 0 1 'ls -la' '문구가 없는 명령: python3 를 부르고 통과'
+  spy_case x9 2 0 "grep '한글 drop table' x" '한글이 든 grep 문구 명령(LC_ALL=C): python3 를 부르지 않고 차단' LC_ALL=C
+  spy_case x10 2 0 "grep '한글 drop table' x" '한글이 든 grep 문구 명령(UTF-8 로캘): python3 를 부르지 않고 차단' LC_ALL=en_US.UTF-8
+  spy_case x11 2 0 "grep 'é drop table' x" '악센트 글자가 든 grep 문구 명령(UTF-8 로캘): python3 를 부르지 않고 차단' LC_ALL=en_US.UTF-8
+  spy_case x12 0 1 'grep -i "drop table" docs/x.md' '풀어 주기 꼴(UTF-8 로캘): python3 를 부르고 통과' LC_ALL=en_US.UTF-8
+  spy_case x13 0 1 'grep -i "drop table" docs/x.md' '풀어 주기 꼴(LC_ALL=C): python3 를 부르고 통과' LC_ALL=C
+  spy_case x14 2 0 "grep --filter=sh 'drop table' x" '긴 옵션이 든 grep 문구 명령: python3 를 부르지 않고 차단'
+  spy_case x15 2 0 "grep -''-filter 'drop table' x" '따옴표로 쪼갠 긴 옵션: python3 를 부르지 않고 차단'
+  spy_case x16 2 0 "grep 'rm -rf drop table' x" '풀어 주기 꼴이지만 다른 패턴도 맞음: python3 를 부르지 않고 차단'
+  spy_case x17 2 0 "grep -i-filter 'drop table' x" '짧은 옵션 묶음 안의 -: python3 를 부르지 않고 차단'
+  spy_case x18 2 0 "grep -i -e-config 'drop table' x" '둘째 옵션 낱말 안의 -: python3 를 부르지 않고 차단'
+  spy_case x19 0 1 "grep -i 'drop table' my-notes/a-b.md" '- 가 든 파일 이름(- 로 시작하지 않는 낱말): python3 를 부르고 통과'
 fi
 
 # r, s: 로캘·PYTHONIOENCODING 에 기대지 않는다. 한글이 든 명령과 한글 이유 문구가 오간다.
@@ -417,7 +510,7 @@ guard_case C5 2 0 "D=build; mkdir -p \$D; cat > \$D/x.sh <<'EOF'${NL}W=\$1; rm -
 guard_case D1 2 0 "echo 'rm -rf x'"
 guard_case D4 2 0 'grep -n "git reset --hard" docs/x.md'
 guard_case D6 2 0 'grep x <<<"rm -rf y"'
-guard_case D9 2 0 'grep -i "drop table" docs/x.md'
+guard_case D9 0 0 'grep -i "drop table" docs/x.md'
 guard_case E1 2 0 'rm -rf build; echo "unclosed'
 guard_case H16 2 0 "cat <<'EOF'${NL}a${NL}rm -rf x"
 guard_case I7 0 0 "cat <<'END DOC'${NL}rm -r -f x${NL}END DOC"
@@ -579,6 +672,47 @@ guard_case M46 2 0 "sh <<'EOF'${NL}cat <<'X'${NL}# a; git push -f${NL}X${NL}EOF"
 guard_case M47 2 2 "sh <<'EOF'${NL}cat <<'X'${NL}# don't${NL}X${NL}git push -f${NL}EOF"
 guard_case M48 2 '?' 'ls *(#qN); git push -f'
 guard_case M49 0 2 "(( v = ##a )); git push -f origin main${NL}# don't"
+
+# 테이블 삭제 문구가 든 검색 명령
+guard_case N1 2 0 "grep -i 'drop table' a.sql | grep -v x"
+guard_case N2 0 0 "grep 'DrOp TaBlE' docs/x.md"
+guard_case N3 2 0 "rg -i 'drop table' ."
+guard_case N4 2 '?' "rg --pre=sh 'drop table' x"
+guard_case N5 2 0 "LC_ALL=C grep 'drop table' x"
+guard_case N6 2 0 "sudo grep 'drop table' x"
+guard_case N7 2 2 "env -S 'psql -c \"drop table t\" -d' grep"
+guard_case N8 2 '?' "./grep 'drop table' x"
+guard_case N9 2 0 "grep 'drop table' x >/dev/null"
+guard_case N10 2 0 "gr\\${NL}ep 'drop table' x"
+guard_case N11 2 0 "grep 'drop table' '|' printf"
+guard_case N12 2 2 "grep 'drop table' a.sql | psql db"
+guard_case N13 2 0 "grep 'drop table' docs/x.md | head"
+guard_case N14 2 0 "echo 'drop table t'"
+guard_case N15 2 0 "git commit -m 'drop table t'"
+guard_case N16 1 0 'grep "drop table docs/x.md'
+guard_case N17 2 0 "grep 'drop table' \$(cat list)"
+guard_case N18 2 2 "grep 'drop table' x; rm -r -f x"
+guard_case N19 2 2 "grep x y # \"${NL}psql -c 'drop table t' # \""
+guard_case N20 2 2 "grep x \\\\${NL}psql -c 'drop table t'"
+guard_case N21 2 0 "egrep 'drop table' a.sql; fgrep 'drop table' b.sql && grep -c x y"
+guard_case N22 2 0 "grep 'drop table' <a.sql"
+guard_case N23 2 0 "grep 'drop table' \`cat list\`"
+guard_case N24 2 0 " grep 'drop table' docs/x.md"
+guard_case N25 2 '?' "grep --filter=sh 'drop table' x"
+guard_case N26 2 '?' "grep -''-filter=sh 'drop table' x"
+guard_case N27 2 '?' "grep \"--filter=sh\" 'drop table' x"
+guard_case N28 2 0 "grep 'drop table' a$(printf '\r')b"
+guard_case N29 2 0 "grep '한글 drop table' x"
+guard_case N30 2 0 "grep 'drop table' x; fgrep () grep q; egrep a b"
+guard_case N31 2 0 "grep -e'drop table' x"
+guard_case N32 2 0 "grep 'drop table' *.sql"
+guard_case N33 2 0 "grep 'rm -rf drop table' x"
+guard_case N34 2 '?' "grep -i-config 'drop table' x"
+guard_case N35 2 '?' "grep -i-pager 'drop table' x"
+guard_case N36 2 '?' "grep -i-filter 'drop table' x"
+guard_case N37 2 '?' "grep -i -e-config 'drop table' x"
+guard_case N38 0 '?' "grep -Q -e 'drop table'"
+guard_case N39 0 0 "grep -e' drop table' x"
 
 # 사례표 대조: 표의 「사례·지금·바라는 값」 세 칸과 위 호출의 인자가 같은 집합인지 본다.
 # 이스케이프한 `\|` 를 지운 뒤 칸을 센다. 다섯 칸이 아닌 행은 「읽지 못한 값」으로 잡힌다. 명령 칸의 내용은 읽지 않는다.

@@ -93,6 +93,9 @@ class StepExecutor:
     DEFAULT_ALLOWED_TOOLS = ["Bash(./gradlew *)", "Bash(./mvnw *)"]
     MIN_CLAUDE_VERSION = "v2.1.259"  # --permission-prompts 를 처음 지원한 판(CLI 문서)
     DENIAL_ITEM_MAX = 120
+    # 결과 JSON 사용량 요약에서 정수여야 하는 값(시도별 출력 파일의 usage 키)
+    USAGE_INT_KEYS = ("num_turns", "duration_ms", "input_tokens", "cache_creation_input_tokens",
+                      "cache_read_input_tokens", "output_tokens")
     SCOPE_WARN_MAX = 20  # scope_warnings 에 남기는 경로 수 — 넘으면 「외 N건」 한 항목으로 줄인다(index 가 커밋된다).
     SCOPE_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
     SCOPE_ITEM_RE = re.compile(r"\s*[-*] ")
@@ -929,6 +932,39 @@ class StepExecutor:
             print(f"  WARN: 권한 거부 기록을 읽지 못했다 — {type(e).__name__}: {e}")
             return []
 
+    def _usage(self, stdout: str) -> Optional[dict]:
+        """세션 결과 JSON 의 사용량 요약(모델·턴·시간·토큰·비용·세션 ID). 읽지 못하거나 필드가 없으면 WARN 후 None.
+        관찰용 기록이다 — 판정·재시도·커밋에 쓰지 않는다(_permission_denials 와 같다). index.json 에는 넣지 않는다."""
+        try:
+            data = json.loads(stdout)
+            u = data["usage"]
+            if not isinstance(data["modelUsage"], dict):
+                raise TypeError("modelUsage 가 객체가 아니다")
+            usage = {
+                "models": list(data["modelUsage"]),
+                "num_turns": data["num_turns"], "duration_ms": data["duration_ms"],
+                "input_tokens": u["input_tokens"], "cache_creation_input_tokens": u["cache_creation_input_tokens"],
+                "cache_read_input_tokens": u["cache_read_input_tokens"], "output_tokens": u["output_tokens"],
+                "total_cost_usd": data["total_cost_usd"], "session_id": data["session_id"],
+            }
+            bad = [k for k in self.USAGE_INT_KEYS if type(usage[k]) is not int]
+            if type(usage["total_cost_usd"]) not in (int, float):
+                bad.append("total_cost_usd")
+            if not isinstance(usage["session_id"], str):
+                bad.append("session_id")
+            if bad:
+                raise TypeError(f"값의 형식이 다르다: {', '.join(bad)}")
+            return usage
+        except Exception as e:
+            print(f"  WARN: 사용량을 읽지 못했다 — {type(e).__name__}: {e}")
+            return None
+
+    @staticmethod
+    def _usage_line(u: dict) -> str:
+        return (f"  사용량: {', '.join(u['models'])} · {u['num_turns']}턴 · {u['duration_ms'] // 1000}초 · "
+                f"입력 {u['input_tokens']} / 캐시쓰기 {u['cache_creation_input_tokens']} / "
+                f"캐시읽기 {u['cache_read_input_tokens']} / 출력 {u['output_tokens']} · ${u['total_cost_usd']:.2f}")
+
     @staticmethod
     def _build_step_context(index: dict) -> str:
         lines = [
@@ -947,7 +983,8 @@ class StepExecutor:
             retry_section = (
                 f"\n## ⚠ 이전 시도 실패 — 아래 에러를 반드시 참고하여 수정하라\n\n"
                 f"{prev_error}\n\n"
-                f"위에 적힌 막다른 길(해 본 방법과 안 된 이유)을 되풀이하지 마라. 판정은 아래 작업 규칙 5번 순서 그대로다. "
+                f"위에 적힌 막다른 길(해 본 방법과 안 된 이유)은 같은 조건에서 다시 시도하지 마라. "
+                f"안 된 이유가 지금은 해당하지 않으면 다시 써도 된다. 판정은 아래 작업 규칙 5번 순서 그대로다. "
                 f"이번 시도를 \"blocked\"로 끝내면 \"blocked_reason\"에, \"error\"로 끝내면 \"error_message\"에 "
                 f"앞 시도의 막다른 길 중 아직 유효한 것을 짧게 이어 적어라. 실행기는 직전 실패 한 건만 다음 시도에 넘긴다.\n\n"
                 f"---\n\n"
@@ -996,7 +1033,7 @@ class StepExecutor:
 
     # --- Claude 호출 ---
 
-    def _invoke_claude(self, step: dict, preamble: str) -> dict:
+    def _invoke_claude(self, step: dict, preamble: str, attempt: int) -> dict:
         step_num, step_name = step["step"], step["name"]
         step_file = self._phase_dir / f"step{step_num}.md"
 
@@ -1039,22 +1076,26 @@ class StepExecutor:
             if stderr:
                 print(f"  stderr: {stderr[:500]}")
 
+        # 시간 초과면 결과 JSON 이 없다. 인자를 모르는 옛 CLI 도 출력이 없어 읽지 않는다(_execute_single_step 이 멈춘다).
+        no_result = timed_out or self._unknown_option(proc.returncode, stdout, stderr)
         output = {
             "step": step_num, "name": step_name,
             "exitCode": proc.returncode, "timedOut": timed_out,
             "stdout": stdout, "stderr": stderr,
-            # 시간 초과면 결과 JSON 이 없다. 인자를 모르는 옛 CLI 도 출력이 없어 읽지 않는다(_execute_single_step 이 멈춘다).
-            "permissionDenials": [] if timed_out or self._unknown_option(proc.returncode, stdout, stderr)
-                                 else self._permission_denials(stdout),
+            "permissionDenials": [] if no_result else self._permission_denials(stdout),
+            "usage": None if no_result else self._usage(stdout),
         }
         out_path = self._phase_dir / f"step{step_num}-output.json"
+        attempt_path = self._phase_dir / f"step{step_num}-attempt{attempt}-output.json"
         switched = self._session_branch is not self._UNCHECKED and self._git_state()[1] != self._session_branch
         if switched or not self._phase_dir.is_dir():
             # 세션이 브랜치를 바꿨다 — 다른 브랜치의 작업 트리에 파일을 만들거나 덮어쓰지 않는다.
             print(f"  WARN: 세션이 브랜치를 바꿨거나 {self._phase_dir} 가 없어 세션 출력을 저장하지 않았다")
             return output
-        with open(out_path, "w") as f:
-            json.dump(output, f, indent=2, ensure_ascii=False)
+        # 시도별 파일은 남기고, stepN-output.json 은 지금처럼 마지막 시도 내용으로 덮어쓴다.
+        for path in (attempt_path, out_path):
+            with open(path, "w") as f:
+                json.dump(output, f, indent=2, ensure_ascii=False)
 
         return output
 
@@ -1097,8 +1138,7 @@ class StepExecutor:
         else:
             if proc.returncode == 0:
                 return None
-        tail = "\n".join(out.splitlines()[-self.BUILD_TAIL_LINES:])
-        return f"{head}: {self._build_cmd}\n{tail}"
+        return f"{head}: {self._build_cmd}\n{self._tail(out)}"
 
     def _run_check(self) -> Optional[str]:
         """검사 명령을 빌드와 같은 방법으로 돌린다. 통과면 None, 실패·시간 초과면 다음 시도에 넘길 에러 문구."""
@@ -1128,8 +1168,15 @@ class StepExecutor:
         else:
             if proc.returncode == 0:
                 return None
-        tail = "\n".join(out.splitlines()[-self.BUILD_TAIL_LINES:])
-        return f"{head}: {self._check_cmd}\n{tail}"
+        return f"{head}: {self._check_cmd}\n{self._tail(out)}"
+
+    def _tail(self, out: str) -> str:
+        """출력의 끝 BUILD_TAIL_LINES 줄. 더 길었으면 잘렸다는 한 줄을 앞에 붙인다."""
+        lines = out.splitlines()
+        tail = "\n".join(lines[-self.BUILD_TAIL_LINES:])
+        if len(lines) > self.BUILD_TAIL_LINES:
+            return f"(출력 {len(lines)}줄 중 마지막 {self.BUILD_TAIL_LINES}줄)\n{tail}"
+        return tail
 
     @staticmethod
     def _kill_group(proc: subprocess.Popen):
@@ -1213,6 +1260,10 @@ class StepExecutor:
             # 세션 커밋 감지는 시도마다 직전 값과 비교한다 — 앞 시도의 빌드가 HEAD 를 바꿨어도 다음 세션 탓으로 돌리지 않는다.
             git_before = self._git_state()
             self._session_branch = git_before[1]
+            if attempt == 1:
+                # 지난 실행의 시도별 출력이 남으면 이번 실행의 시도와 섞인다 — 이 step 의 것만 지운다(실행기가 쓴 세션 출력 파일이고 커밋에서 빠진다).
+                for old in self._phase_dir.glob(f"step{step_num}-attempt*-output.json"):
+                    old.unlink()
             # 세션이 phases/ 밖을 바꿨는지는 시도마다 세션 직전·직후로 본다(빌드 전). 다른 프로세스가 쓴 것도 변경으로 본다.
             tree_before = self._tree_fingerprint()
             # Gradle 은 입력이 그대로면 :test 가 UP-TO-DATE 라 리포트를 다시 쓰지 않는다(세션이 먼저 빌드했거나 앞 시도에서
@@ -1220,8 +1271,11 @@ class StepExecutor:
             if step_start is None:
                 step_start = time.time_ns()
             with progress_indicator(tag) as pi:
-                out = self._invoke_claude(step, preamble)
+                out = self._invoke_claude(step, preamble, attempt)
             elapsed = int(pi.elapsed)
+            # 진행 표시가 끝난 뒤 찍는다 — 터미널에서 표시 줄과 섞이지 않게.
+            if out.get("usage"):
+                print(self._usage_line(out["usage"]))
             tree_after = self._tree_fingerprint()
 
             git_after = self._git_state()

@@ -504,7 +504,7 @@ class TestInvokeClaude:
         preamble = "PREAMBLE\n"
 
         with patch("subprocess.Popen", return_value=_fake_popen('{"result": "ok"}')) as mock_popen:
-            output = executor._invoke_claude(step, preamble)
+            output = executor._invoke_claude(step, preamble, 1)
 
         cmd = mock_popen.call_args[0][0]
         assert cmd[0] == "claude"
@@ -518,7 +518,7 @@ class TestInvokeClaude:
         step = {"step": 2, "name": "ui"}
 
         with patch("subprocess.Popen", return_value=_fake_popen('{"ok": true}')):
-            executor._invoke_claude(step, "preamble")
+            executor._invoke_claude(step, "preamble", 1)
 
         output_file = executor._phase_dir / "step2-output.json"
         assert output_file.exists()
@@ -526,11 +526,12 @@ class TestInvokeClaude:
         assert data["step"] == 2
         assert data["name"] == "ui"
         assert data["exitCode"] == 0
+        assert set(data) == {"step", "name", "exitCode", "timedOut", "stdout", "stderr", "permissionDenials", "usage"}
 
     def test_nonexistent_step_file_exits(self, executor):
         step = {"step": 99, "name": "nonexistent"}
         with pytest.raises(SystemExit) as exc_info:
-            executor._invoke_claude(step, "preamble")
+            executor._invoke_claude(step, "preamble", 1)
         assert exc_info.value.code == 1
 
     def test_timeout_is_1800(self, executor):
@@ -538,7 +539,7 @@ class TestInvokeClaude:
         proc = _fake_popen()
 
         with patch("subprocess.Popen", return_value=proc):
-            executor._invoke_claude(step, "preamble")
+            executor._invoke_claude(step, "preamble", 1)
 
         assert proc.communicate.call_args[1]["timeout"] == 1800
 
@@ -1002,7 +1003,7 @@ class TestExecuteSingleStepBuildGate:
     def _session_writes(self, executor, status, **extra):
         calls = []
 
-        def fake_invoke(step, preamble):
+        def fake_invoke(step, preamble, attempt):
             calls.append(preamble)
             idx = json.loads(executor._index_file.read_text())
             for s in idx["steps"]:
@@ -1098,14 +1099,28 @@ class TestExecuteSingleStepBuildGate:
         assert executor._commit_step.call_count == 0
         assert executor._commit_state.call_count == 1
 
+    def test_build_timeout_with_cut_marker_ends_step_without_retry(self, executor):
+        # 시간 초과로 회수한 출력이 40줄을 넘어 잘림 표시가 붙어도 재시도하지 않는다.
+        calls = self._session_writes(executor, "completed", summary="UI 완료")
+        executor._build_cmd = "for i in $(seq 1 50); do echo line$i; done; sleep 20"
+        with patch.object(ex.StepExecutor, "BUILD_TIMEOUT", 1):
+            with pytest.raises(SystemExit) as e:
+                executor._execute_single_step(self._step2(executor), "")
+        assert e.value.code == 1
+        assert len(calls) == 1
+        s = self._step2(executor)
+        assert s["status"] == "error"
+        assert s["error_message"].startswith("AC 빌드 시간 초과(1초)")
+        assert "(출력 50줄 중 마지막 40줄)\nline11\n" in s["error_message"]
+
     def test_build_failure_clears_summary_before_retry(self, executor):
         seen = []
         calls = self._session_writes(executor, "completed", summary="UI 완료")
         inner = executor._invoke_claude
 
-        def recording_invoke(step, preamble):
+        def recording_invoke(step, preamble, attempt):
             seen.append(self._step2(executor).get("summary"))
-            return inner(step, preamble)
+            return inner(step, preamble, attempt)
 
         executor._invoke_claude = recording_invoke
         executor._build_cmd = "test -f marker || { touch marker; exit 1; }"
@@ -1175,7 +1190,7 @@ def _session_does(executor, status, write=None, stage=False, **extra):
     """세션 흉내: 코드 파일을 쓰고(선택, staged 까지) index 의 step 2 status 를 적는다."""
     calls = []
 
-    def fake_invoke(step, preamble):
+    def fake_invoke(step, preamble, attempt):
         calls.append(preamble)
         root = Path(executor._root)
         if write:
@@ -1466,9 +1481,9 @@ class TestStateCommitWithIgnoredOutput:
         inner = _session_does(executor, status, write="src/Ui.java", **extra)
         fake = executor._invoke_claude
 
-        def with_output(step, preamble):
+        def with_output(step, preamble, attempt):
             (executor._phase_dir / f"step{step['step']}-output.json").write_text("{}")
-            return fake(step, preamble)
+            return fake(step, preamble, attempt)
 
         executor._invoke_claude = with_output
         return inner
@@ -1509,7 +1524,7 @@ class TestSessionTimeoutTruncatedIndex:
     """세션이 index.json 을 쓰다 시간 초과로 끝나도 실행기는 죽지 않고 error 를 기록한다."""
 
     def test_truncated_index_after_timeout_records_error(self, executor):
-        def truncating_invoke(step, preamble):
+        def truncating_invoke(step, preamble, attempt):
             text = executor._index_file.read_text()
             executor._index_file.write_text(text[: len(text) // 2])
             return {"timedOut": True}
@@ -1537,7 +1552,7 @@ def _session_acts(executor, actions, status="completed", **extra):
     action 이 dict 를 돌려주면 그것을 _invoke_claude 반환값으로 쓴다(timedOut 등)."""
     calls = []
 
-    def fake_invoke(step, preamble):
+    def fake_invoke(step, preamble, attempt):
         calls.append(preamble)
         act = actions[min(len(calls), len(actions)) - 1]
         ret = act(Path(executor._root)) or {}
@@ -1803,7 +1818,7 @@ class TestSessionCheckEdgeCases:
             git_repo("commit", "-q", "-m", "session commit")
             executor._index_file.write_text('{"steps": null}')
 
-        executor._invoke_claude = lambda step, preamble: act(Path(executor._root)) or {}
+        executor._invoke_claude = lambda step, preamble, attempt: act(Path(executor._root)) or {}
         executor._build_cmd = "true"
         assert _run_step(executor) == 1
         s = _head_step2(git_repo)
@@ -1869,6 +1884,7 @@ class TestSessionCheckFailures:
         assert _run_step(executor) == 1
         assert git_repo("rev-parse", "--abbrev-ref", "HEAD").strip() == "other"
         assert not (executor._phase_dir / "step2-output.json").exists()
+        assert not list(executor._phase_dir.glob("step2-attempt*-output.json"))
         assert "세션이 브랜치를 바꿈" in capsys.readouterr().out
 
 
@@ -1887,6 +1903,8 @@ class TestSessionOutputNotCommitted:
         _write(tmp_project, "src/Ui.java", "class Ui {}\n")
         (executor._phase_dir / "step1-output.json").write_text("{}")
         (executor._phase_dir / "step2-output.json").write_text("{}")
+        (executor._phase_dir / "step2-attempt1-output.json").write_text("{}")
+        (executor._phase_dir / "step2-attempt2-output.json").write_text("{}")
         other = tmp_project / "phases" / "ABC-5678"  # 무시 규칙 없는 저장소에서 앞서 끝난 다른 phase
         other.mkdir()
         (other / "step0-output.json").write_text("{}")
@@ -1913,7 +1931,9 @@ class TestSessionOutputNotCommitted:
         assert "phases/ABC-1234/step1-output.json" not in committed
         assert "phases/ABC-1234/step2-output.json" not in committed
         assert "phases/ABC-5678/step0-output.json" not in committed
+        assert not any("attempt" in f for f in committed)
         assert (executor._phase_dir / "step2-output.json").exists()
+        assert (executor._phase_dir / "step2-attempt2-output.json").exists()
 
     @pytest.mark.parametrize("ignore", [True, False], ids=["ignore-rule", "no-ignore-rule"])
     def test_phase_done_commit(self, executor, tmp_project, monkeypatch, ignore):
@@ -1926,6 +1946,15 @@ class TestSessionOutputNotCommitted:
         assert "phases/ABC-1234/step1-output.json" not in committed
         assert "phases/ABC-1234/step2-output.json" not in committed
         assert "phases/ABC-5678/step0-output.json" not in committed
+        assert not any("attempt" in f for f in committed)
+
+    def test_attempt_output_matches_repo_ignore_rule(self, tmp_project, monkeypatch):
+        # 이 저장소의 .gitignore 를 그대로 쓴다 — 시도별 파일 이름이 기존 무시 규칙에 들어가는지 본다.
+        (tmp_project / ".gitignore").write_text((ex.ROOT / ".gitignore").read_text(encoding="utf-8"))
+        g = _git_init(tmp_project, monkeypatch, ".")
+        _write(tmp_project, "phases/ABC-1234/step2-attempt1-output.json", "{}")
+        assert g("check-ignore", "phases/ABC-1234/step2-attempt1-output.json").strip() \
+            == "phases/ABC-1234/step2-attempt1-output.json"
 
 
 DEFAULT_TOOLS = ["Bash(./gradlew *)", "Bash(./mvnw *)"]
@@ -1972,7 +2001,7 @@ class TestSessionPermissions:
 
     def test_default_argv(self, executor):
         with patch("subprocess.Popen", return_value=_fake_popen()) as m:
-            executor._invoke_claude({"step": 2, "name": "ui"}, "PRE\n")
+            executor._invoke_claude({"step": 2, "name": "ui"}, "PRE\n", 1)
         cmd = m.call_args[0][0]
         assert cmd[:7] == ["claude", "-p", "--permission-mode", "acceptEdits",
                            "--permission-prompts", "none", "--allowedTools"]
@@ -1984,7 +2013,7 @@ class TestSessionPermissions:
         _set_index(executor, allowed_tools=["Bash(docker compose *)"])
         executor._allowed_tools = executor._load_allowed_tools()
         with patch("subprocess.Popen", return_value=_fake_popen()) as m:
-            executor._invoke_claude({"step": 2, "name": "ui"}, "PRE\n")
+            executor._invoke_claude({"step": 2, "name": "ui"}, "PRE\n", 1)
         assert _tools_in(m.call_args[0][0]) == DEFAULT_TOOLS + ["Bash(docker compose *)"]
 
     def test_no_field_gives_defaults(self, executor):
@@ -2132,7 +2161,7 @@ class TestPermissionDenialsRecorded:
         proc = _fake_popen("")
         proc.communicate.side_effect = [subprocess.TimeoutExpired("claude", 1), ("", "")]
         with patch("subprocess.Popen", return_value=proc), patch.object(ex.StepExecutor, "_kill_group"):
-            out = executor._invoke_claude({"step": 2, "name": "ui"}, "PRE\n")
+            out = executor._invoke_claude({"step": 2, "name": "ui"}, "PRE\n", 1)
         assert out["timedOut"] is True
         assert "권한 거부 기록" not in capsys.readouterr().out
 
@@ -2374,6 +2403,7 @@ class TestScopeWarnings:
         def act(root):
             _write(root, "phases/ABC-1234/step2-output.json", "{}\n")
             _write(root, "phases/ABC-1234/step1-output.json", "{}\n")
+            _write(root, "phases/ABC-1234/step2-attempt1-output.json", "{}\n")
             with open(root / "phases/ABC-1234/step2.md", "a") as f:
                 f.write("\n세션이 덧붙인 줄\n")
             self._ctl(root)
@@ -2670,7 +2700,8 @@ class TestPreambleDeadEnds:
         pre = executor._build_preamble("", "", prev_error="타입 에러 발생")
         section = pre[pre.index("이전 시도 실패"):pre.index("## 작업 규칙")]
         assert "타입 에러 발생" in section
-        assert "위에 적힌 막다른 길(해 본 방법과 안 된 이유)을 되풀이하지 마라." in section
+        assert ("위에 적힌 막다른 길(해 본 방법과 안 된 이유)은 같은 조건에서 다시 시도하지 마라. "
+                "안 된 이유가 지금은 해당하지 않으면 다시 써도 된다. 판정은 아래 작업 규칙 5번 순서 그대로다.") in section
         assert "판정은 아래 작업 규칙 5번 순서 그대로다." in section
         assert ('이번 시도를 "blocked"로 끝내면 "blocked_reason"에, "error"로 끝내면 "error_message"에 '
                 "앞 시도의 막다른 길 중 아직 유효한 것을 짧게 이어 적어라.") in section
@@ -2678,7 +2709,7 @@ class TestPreambleDeadEnds:
 
     def test_retry_line_absent_without_prev_error(self, executor):
         pre = executor._build_preamble("", "")
-        assert "되풀이하지 마라" not in pre and "직전 실패 한 건만" not in pre
+        assert "같은 조건에서 다시 시도하지 마라" not in pre and "직전 실패 한 건만" not in pre
 
     def test_only_item_5_changes_without_prev_error(self, executor):
         pre = executor._build_preamble("G", "CTX\n\n")
@@ -2777,7 +2808,7 @@ class TestNoChangeNoRetry:
     def test_no_status_without_change_is_not_retried(self, executor, repo, capsys):
         calls = []
 
-        def fake_invoke(step, preamble):  # 상태 파일에 아무것도 쓰지 않는다
+        def fake_invoke(step, preamble, attempt):  # 상태 파일에 아무것도 쓰지 않는다
             calls.append(preamble)
             return {"exitCode": 0}
         executor._invoke_claude = fake_invoke
@@ -4223,9 +4254,9 @@ class TestReportCheckInStep:
         calls = run(_ac_md("OrderTest#a"), [self._gradle("failure"), self._gradle()], summary="UI")
         inner = executor._invoke_claude
 
-        def recording(step, preamble):
+        def recording(step, preamble, attempt):
             seen.append(_step2_now(executor).get("summary"))
-            return inner(step, preamble)
+            return inner(step, preamble, attempt)
 
         executor._invoke_claude = recording
         assert executor._execute_single_step(STEP2, "") is True
@@ -4629,7 +4660,7 @@ class TestRunCheck:
         executor._check_cmd = "for i in $(seq 1 100); do echo line$i; done; echo err >&2; exit 3"
         err = executor._run_check()
         tail = "\n".join([f"line{i}" for i in range(62, 101)] + ["err"])
-        assert err == f"AC 검사 실패(exit 3): {executor._check_cmd}\n{tail}"
+        assert err == f"AC 검사 실패(exit 3): {executor._check_cmd}\n(출력 101줄 중 마지막 40줄)\n{tail}"
 
     def test_timeout_kills_child_processes(self, executor, tmp_project):
         executor._check_cmd = "sleep 20 & echo $! > child.pid; wait"
@@ -4739,9 +4770,9 @@ class TestCheckCommandInStep:
         calls = run(check, error_message="세션 메모")
         inner = executor._invoke_claude
 
-        def recording(step, preamble):
+        def recording(step, preamble, attempt):
             seen.append(_step2_now(executor).get("summary"))
-            return inner(step, preamble)
+            return inner(step, preamble, attempt)
 
         executor._invoke_claude = recording
         assert _run_step(executor) == 1
@@ -4948,3 +4979,153 @@ class TestCheckChangesCommitted:
         sha = git_repo("log", "--format=%H", "--grep", SUCCESS_MSG, "--fixed-strings", "-n", "1").strip()
         files = git_repo("show", "--name-only", "--format=", sha).split()
         assert "formatted.txt" in files and A_SRC in files
+
+
+# ---------------------------------------------------------------------------
+# 시도별 사용량 기록(관찰용 — 판정에 쓰지 않는다)
+# ---------------------------------------------------------------------------
+
+def _result_json(session_id="sess-1", drop=(), **over):
+    """claude -p --output-format json 결과 꼴. drop 의 최상위 키는 뺀다."""
+    data = {
+        "type": "result", "subtype": "success", "permission_denials": [],
+        "num_turns": 18, "duration_ms": 47321, "total_cost_usd": 0.7213, "session_id": session_id,
+        "usage": {"input_tokens": 20, "cache_creation_input_tokens": 66383,
+                  "cache_read_input_tokens": 570280, "output_tokens": 3654},
+        "modelUsage": {"claude-opus-5-5": {"costUSD": 0.7213}},
+    }
+    data.update(over)
+    for k in drop:
+        data.pop(k)
+    return json.dumps(data)
+
+
+USAGE_1 = {
+    "models": ["claude-opus-5-5"], "num_turns": 18, "duration_ms": 47321,
+    "input_tokens": 20, "cache_creation_input_tokens": 66383, "cache_read_input_tokens": 570280,
+    "output_tokens": 3654, "total_cost_usd": 0.7213, "session_id": "sess-1",
+}
+USAGE_LINE = "  사용량: claude-opus-5-5 · 18턴 · 47초 · 입력 20 / 캐시쓰기 66383 / 캐시읽기 570280 / 출력 3654 · $0.72"
+USAGE_WARN = "  WARN: 사용량을 읽지 못했다"
+
+
+class TestAttemptUsage:
+    """시도마다 결과 JSON 의 사용량을 화면 한 줄과 시도별 출력 파일에 남긴다. index.json 에는 넣지 않는다."""
+
+    @staticmethod
+    def _run(executor, stdouts, build="true"):
+        outs = iter(stdouts)
+        argvs = []
+
+        def fake(cmd, **kw):
+            if cmd[0] != "claude":
+                return _REAL_POPEN(cmd, **kw)
+            return _popen_session(executor, next(outs), argvs)(cmd, **kw)
+
+        executor._commit_step = MagicMock()
+        executor._build_cmd = build
+        with patch("subprocess.Popen", side_effect=fake):
+            assert executor._execute_single_step({"step": 2, "name": "ui"}, "") is True
+        return argvs
+
+    @staticmethod
+    def _read(executor, name):
+        return json.loads((executor._phase_dir / name).read_text(encoding="utf-8"))
+
+    def test_summary_line_and_files(self, executor, capsys):
+        self._run(executor, [_result_json()])
+        out = capsys.readouterr().out
+        assert USAGE_LINE + "\n" in out
+        assert USAGE_WARN not in out
+        assert self._read(executor, "step2-attempt1-output.json")["usage"] == USAGE_1
+        assert self._read(executor, "step2-output.json") == self._read(executor, "step2-attempt1-output.json")
+        index_text = executor._index_file.read_text(encoding="utf-8")
+        assert "sess-1" not in index_text and "usage" not in index_text and "total_cost_usd" not in index_text
+
+    def test_two_attempts_keep_both_files(self, executor, capsys):
+        argvs = self._run(executor, [_result_json("sess-1"), _result_json("sess-2")],
+                          build="test -f marker || { touch marker; exit 1; }")
+        assert len(argvs) == 2
+        assert self._read(executor, "step2-attempt1-output.json")["usage"]["session_id"] == "sess-1"
+        assert self._read(executor, "step2-attempt2-output.json")["usage"]["session_id"] == "sess-2"
+        assert self._read(executor, "step2-output.json")["usage"]["session_id"] == "sess-2"
+        assert capsys.readouterr().out.count("  사용량: ") == 2
+
+    def test_first_attempt_removes_stale_attempt_files_of_this_step_only(self, executor):
+        d = executor._phase_dir
+        for name in ("step2-attempt2-output.json", "step2-attempt3-output.json",
+                     "step1-attempt1-output.json", "step20-attempt1-output.json"):
+            (d / name).write_text("{}")
+        self._run(executor, [_result_json()])
+        assert sorted(p.name for p in d.glob("step2-attempt*-output.json")) == ["step2-attempt1-output.json"]
+        assert (d / "step1-attempt1-output.json").exists()
+        assert (d / "step20-attempt1-output.json").exists()
+
+    @pytest.mark.parametrize("stdout", [
+        "not json",
+        "[1]",
+        _result_json(drop=("total_cost_usd",)),
+        _result_json(drop=("usage",)),
+        _result_json(modelUsage=["claude-opus-5-5"]),
+        _result_json(usage={"input_tokens": 20, "cache_creation_input_tokens": 1,
+                            "cache_read_input_tokens": 1, "output_tokens": "3654"}),
+    ], ids=["not-json", "not-object", "no-cost", "no-usage", "models-not-object", "token-not-int"])
+    def test_unreadable_usage_warns_once_and_continues(self, executor, capsys, stdout):
+        self._run(executor, [stdout])
+        out = capsys.readouterr().out
+        assert out.count(USAGE_WARN) == 1
+        assert "  사용량: " not in out
+        assert self._read(executor, "step2-output.json")["usage"] is None
+        assert json.loads(executor._index_file.read_text())["steps"][2]["status"] == "completed"
+
+    def test_timeout_does_not_read_usage(self, executor, capsys):
+        proc = _fake_popen("")
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("claude", 1), ("", "")]
+        with patch("subprocess.Popen", return_value=proc), patch.object(ex.StepExecutor, "_kill_group"):
+            out = executor._invoke_claude({"step": 2, "name": "ui"}, "PRE\n", 1)
+        assert out["usage"] is None
+        assert "사용량" not in capsys.readouterr().out
+
+    def test_old_cli_does_not_read_usage(self, executor, tmp_path, monkeypatch, capsys):
+        TestOldClaudeCli._claude_failing_with(tmp_path, monkeypatch, "error: unknown option '--permission-prompts'")
+        executor._commit_state = MagicMock()
+        executor._build_cmd = "true"
+        with pytest.raises(SystemExit) as e:
+            executor._execute_single_step({"step": 2, "name": "ui"}, "")
+        assert e.value.code == 1
+        assert "사용량" not in capsys.readouterr().out
+        assert self._read(executor, "step2-attempt1-output.json")["usage"] is None
+
+
+# ---------------------------------------------------------------------------
+# 빌드·검사 출력 잘림 표시
+# ---------------------------------------------------------------------------
+
+class TestTailCutMarker:
+    """출력이 BUILD_TAIL_LINES 보다 길 때만 꼬리 앞에 「(출력 N줄 중 마지막 40줄)」 한 줄을 붙인다."""
+
+    @staticmethod
+    def _cmd(n):
+        return f"for i in $(seq 1 {n}); do echo line$i; done; exit 3"
+
+    @pytest.mark.parametrize("kind", ["build", "check"])
+    def test_40_lines_no_marker(self, executor, kind):
+        cmd = self._cmd(40)
+        tail = "\n".join(f"line{i}" for i in range(1, 41))
+        if kind == "build":
+            executor._build_cmd = cmd
+            assert executor._run_build() == f"AC 빌드 실패(exit 3): {cmd}\n{tail}"
+        else:
+            executor._check_cmd = cmd
+            assert executor._run_check() == f"AC 검사 실패(exit 3): {cmd}\n{tail}"
+
+    @pytest.mark.parametrize("kind", ["build", "check"])
+    def test_41_lines_marker_and_last_40(self, executor, kind):
+        cmd = self._cmd(41)
+        tail = "\n".join(f"line{i}" for i in range(2, 42))
+        if kind == "build":
+            executor._build_cmd = cmd
+            assert executor._run_build() == f"AC 빌드 실패(exit 3): {cmd}\n(출력 41줄 중 마지막 40줄)\n{tail}"
+        else:
+            executor._check_cmd = cmd
+            assert executor._run_check() == f"AC 검사 실패(exit 3): {cmd}\n(출력 41줄 중 마지막 40줄)\n{tail}"
