@@ -60,7 +60,7 @@
 }
 ```
 
-- `dir`: task 디렉토리명 = Jira 티켓 번호(또는 slug).
+- `dir`: task 디렉토리명 = Jira 티켓 번호(또는 slug). `phases/` 바로 아래 한 단계 폴더의 이름이다. `/`가 든 이름(`group/ABC-1234`)은 쓰지 않는다 — execute.py가 exit 1로 멈춘다.
 - `status`: `"pending"` | `"completed"` | `"error"` | `"blocked"`. execute.py가 실행 중 자동으로 업데이트한다.
 - 타임스탬프(`completed_at`, `failed_at`, `blocked_at`)는 execute.py가 상태 변경 시 자동 기록한다. 생성 시 넣지 않는다.
 
@@ -87,9 +87,9 @@
   ```json
   "git": { "branch_prefix": "feature/", "commit_format": "[{ticket}] {message}" }
   ```
-- `steps[].step`: 0부터 시작하는 순번.
+- `steps[].step`: 0부터 시작하는 순번. 정수로 적는다 — `"0"`·`false`·`3.0`은 정수가 아니어서 execute.py가 exit 1로 멈춘다. 같은 번호를 두 번 쓰지 않는다 — 겹친 번호가 있으면 execute.py가 세션을 띄우기 전에 exit 1로 멈춘다.
 - `steps[].name`: kebab-case slug.
-- `steps[].status`: 초기값은 모두 `"pending"`.
+- `steps[].status`: 초기값은 모두 `"pending"`. 값은 `"pending"`·`"completed"`·`"error"`·`"blocked"` 넷 중 하나다. 그 밖의 값(`"skipped"`·`"in_progress"` 등)이거나 `status`가 없는 step이 있으면 execute.py가 exit 1로 멈춘다.
 
 상태 전이와 자동 기록 필드:
 
@@ -229,8 +229,10 @@ python3 scripts/execute.py {ticket} --push  # 실행 후 push
 
 execute.py가 자동으로 처리하는 것:
 
+- phase 폴더 이름 확인 — `{ticket}` 인자는 `phases/` 바로 아래 한 단계 폴더의 이름이다. 끝의 `/` 하나는 떼고 읽는다(`ABC-1234/`는 `ABC-1234`와 같다). 뗀 뒤에도 `/`가 있거나(`group/ABC-1234`·`./ABC-1234`), 비었거나, `.`·`..`이면 다른 검사보다 먼저 `ERROR: phase 폴더 이름 '…' 은 쓸 수 없다 — …`를 찍고 exit 1로 멈춘다
 - 실행 전 작업 트리 확인 — 브랜치를 바꾸기 전에 `phases/` 밖에 커밋되지 않은 변경(미추적 파일 포함)이 있으면 목록을 보이고 멈춘다
-- `feature/{ticket}` 브랜치 생성/checkout (형식은 `docs/GIT.md` 참조)
+- `feature/{ticket}` 브랜치 생성/checkout (형식은 `docs/GIT.md` 참조). 이미 있는 브랜치면 상태 파일 확인 앞에서 전환하고, 없는 브랜치는 상태 파일 확인을 지난 뒤에 만든다
+- 상태 파일 확인 — 세션을 띄우기 전에, 그리고 새 브랜치는 만들기 전에(이미 있는 브랜치로는 전환한 뒤에) `phases/{ticket}/index.json`의 `steps`를 본다. 검사는 구조 → 겹침 → `status` 순서이고, 구조·겹침 오류와 `status` 값 오류(넷 밖의 값·`status` 없음)는 아래 문구 다음 줄에 `phases/{ticket}/index.json 을 고친 뒤 다시 실행하라.`를 찍고 exit 1로 멈춘다. 구조: `steps`가 리스트가 아니면(키가 없거나 `null`·객체·문자열) `ERROR: steps 가 리스트가 아니다.`, 항목이 객체가 아니면 `ERROR: steps[2] 가 객체가 아니다.`, 항목에 `step`이 없으면 `ERROR: steps[2] 에 step 이 없다.`, `step`이 정수가 아니면 `ERROR: steps[2] 의 step 이 정수가 아니다: "0"`(`[2]` 자리에는 0부터 센 항목 자리가, 끝에는 그 값이 JSON 꼴로 찍힌다. `"0"`·`false`·`3.0`은 정수가 아니다). 겹침: step 번호가 겹치면 `ERROR: 겹친 step 번호: 1, 3 — step 번호는 index 안에서 하나씩이어야 한다.`(`1, 3` 자리에 겹친 번호가 찍힌다). 그다음 `status`를 step 순서대로 보고 처음 걸린 step에서 멈춘다 — `error`면 exit 1, `blocked`면 exit 2, 넷(`pending`·`completed`·`error`·`blocked`) 밖의 값이거나 `status`가 없으면 `ERROR: Step {N} ({name}) 의 status 가 "…" 이다 — pending·completed·error·blocked 중 하나여야 한다.`(없으면 `… 에 status 가 없다 — …`)를 찍고 exit 1. `"…"` 자리의 값은 JSON 꼴로 찍힌다 — 문자열이면 따옴표가 붙고(`"skipped"`), 문자열이 아니면 `null`·`3`처럼 따옴표 없이 찍힌다. 세 검사(구조·겹침·`status`)는 step을 고르기 전마다, 그리고 phase를 완료로 치기 전에 다시 한다. 구조·겹침 검사는 세션이 끝난 직후, 그 step을 완료로 적기 전에도 한 번 더 한다 — 세션이 `steps`의 구조를 깨뜨리거나 다른 step의 번호를 겹치게 바꿨으면 빌드를 돌리지 않고, 그 step을 완료로 적지 않고, 커밋 없이 같은 `ERROR:` 문구로 exit 1로 멈춘다(그 step의 변경은 커밋되지 않은 채 작업 트리에 남는다). 구조·겹침에 걸리지 않아도 step 번호 목록(항목 순서대로 읽은 `step` 값들)이 세션 전과 다르면 — 번호를 다른 값으로 바꾸거나 서로 바꿔 적었거나, 항목의 순서를 바꾸거나 지우거나 더했으면 — 같은 자리에서 `ERROR: 세션이 step 번호 목록을 바꿨다 — 세션 전 [0, 1, 2], 세션 뒤 [1, 0, 2].`를 찍고 같은 방식으로 멈춘다. 세션이 시간 초과로 끝났거나 커밋했거나 HEAD를 바꾼 경우에는 이 검사를 하지 않고, 세션 전에 읽어 둔 index에 그 step의 실패를 기록한다. 세션이 브랜치를 바꿨으면 이 검사도 기록도 하지 않고 멈춘다. 세션이 다른 step의 `status`를 바꿔 다음 step을 고르기 전의 검사에서 걸리면 다음 step을 돌리지 않고, `phases/index.json` 갱신, 별도 실패·중단 기록 커밋, 「phase 완료」 커밋 없이 멈춘다. 이때 세션이 다른 step에 써 넣은 값은 직전 step의 산출물 기록 커밋에 이미 들어가 있다. `pending`인 step이 없어도 `completed`가 아닌 step이 남아 있으면 phase를 완료로 치지 않는다
 - 가드레일 주입 — CLAUDE.md + `.claude/harness.json` 원문 + docs/*.md 내용을 매 step 프롬프트에 포함
 - 컨텍스트 누적 — 완료된 step의 summary를 다음 step 프롬프트에 전달
 - 자가 교정 — 실패 시 재시도하며(시도는 첫 시도를 포함해 최대 3회), 이전 에러 메시지를 프롬프트에 피드백. execute.py가 다음 시도에 자동으로 넘기는 것은 직전 실패 메시지 한 건이다. 그 앞 시도의 내용은 세션이 그 메시지에 이어 적은 만큼만 남는다
@@ -257,10 +259,11 @@ execute.py가 자동으로 처리하는 것:
 - **`error_message`가 「세션이 커밋함」으로 시작하는 error**: `error_message`의 `HEAD <이전 HEAD> → <세션 뒤 HEAD>`에서 이전 HEAD를 확인하고 `git log <이전 HEAD>..HEAD`로 세션이 만든 커밋을 본다. 그 커밋을 남길지 `git reset --soft <이전 HEAD>`로 풀지 정한다. 풀면 execute.py의 「실패 기록」 커밋도 함께 풀린다. 풀었으면 위 error 절차(남은 변경 정리 → `"pending"` → 재실행)로 이어간다.
 - **`error_message`가 「[변경 없이 실패 — 재시도하지 않음]」으로 시작하는 error**: 세션이 아무것도 바꾸지 못한 이유를 `error_message`에서 확인한다. 세션이 상태를 적지 않고 끝났으면 `error_message`에는 `Step did not update status`만 남으므로 `phases/{ticket}/step{N}-output.json`의 세션 응답에서 이유를 본다. step 파일의 지시(「작업」「범위」「Acceptance Criteria」)를 고치거나 원인을 해결한 뒤 위 error 절차로 이어간다. step 파일과 코드를 그대로 두고 재실행하면 같은 자리에서 다시 멈출 가능성이 크다.
 - **「세션이 브랜치를 바꿈」을 출력하고 멈춘 경우**: execute.py는 상태 파일·커밋에 기록하지 않는다. 화면에 안내된 `git switch …` 명령으로 돌아가 남은 변경을 정리한 뒤 재실행한다. 돌아온 뒤 해당 step이 `error`나 `blocked`로 적혀 있으면(세션이 직접 적은 것) 사유를 확인하고 `"pending"`으로 바꾼 뒤 재실행한다.
-- **`ERROR:`와 git 커밋(또는 stage) 실패를 출력하고 exit 1로 멈춘 경우**: 오류 원문에서 원인(커밋 훅의 거부, 사용자 이름·이메일 미설정, index 잠금 등)을 해결한다. 그 phase 브랜치에서 `git status`로 남은 변경을 확인하고, 남은 변경을 모두 직접 커밋한다. `phases/` 아래의 상태 파일(`phases/{ticket}/index.json`, 있으면 `phases/index.json`)과 아직 커밋되지 않은 step 파일도 넣는다. 코드 커밋이 이미 됐으면 남은 것만 커밋한다. `step{N}-output.json`은 넣지 않는다 — 스테이징돼 있으면(`git diff --cached --name-only`로 확인) `git reset -q HEAD -- 'phases/*/step*-output.json'`으로 내린다(파일은 남는다). 그다음 재실행한다 — `completed`로 적힌 step은 건너뛴다. 남은 변경을 버리지 마라. 이유: 버리면 `completed`로 적힌 step의 코드가 없는 상태가 된다. 버린 뒤에도 그 step이 `completed`로 적혀 있으면 `phases/{ticket}/index.json`의 해당 step `status`를 `"pending"`으로 바꾸고 `completed_at`·`summary`를 삭제한 뒤 재실행한다. 「phase 완료」 커밋만 실패한 경우는 원인을 해결하고 재실행하면 완료 기록 커밋을 다시 시도한다.
+- **`ERROR:`와 git 커밋(또는 stage) 실패를 출력하고 exit 1로 멈춘 경우**: 오류 원문에서 원인(커밋 훅의 거부, 사용자 이름·이메일 미설정, index 잠금 등)을 해결한다. 그 phase 브랜치에서 `git status`로 남은 변경을 확인하고, 남은 변경을 모두 직접 커밋한다. `phases/` 아래의 상태 파일(`phases/{ticket}/index.json`, 있으면 `phases/index.json`)과 아직 커밋되지 않은 step 파일도 넣는다. 코드 커밋이 이미 됐으면 남은 것만 커밋한다. `step{N}-output.json`은 넣지 않는다 — 스테이징돼 있으면(`git diff --cached --name-only`로 확인) `git reset -q HEAD -- ':(glob)phases/**/step*-output.json'`으로 내린다(파일은 남는다). 그다음 재실행한다 — `completed`로 적힌 step은 건너뛴다. 남은 변경을 버리지 마라. 이유: 버리면 `completed`로 적힌 step의 코드가 없는 상태가 된다. 버린 뒤에도 그 step이 `completed`로 적혀 있으면 `phases/{ticket}/index.json`의 해당 step `status`를 `"pending"`으로 바꾸고 `completed_at`·`summary`를 삭제한 뒤 재실행한다. 「phase 완료」 커밋만 실패한 경우는 원인을 해결하고 재실행하면 완료 기록 커밋을 다시 시도한다.
 - **`blocked_reason`이 step의 「멈출 조건」인 blocked**: 사유에 따라 먼저 바로잡는다 — 범위가 모자랐으면 step 파일의 「범위」에 경로를 더하고, 지시가 코드와 달랐으면 「작업」이나 「Acceptance Criteria」를 고치고, 인증·설정이 없었으면 그것을 갖춘다. 범위·지시가 사유인데 step 파일을 그대로 두고 재실행하면 같은 사유로 다시 멈춘다. 그다음 blocked 절차로 이어간다.
 - **`blocked_reason`이 권한 거부인 blocked**: step의 `permission_denials`에서 거부된 명령을 확인한다. 그 명령이 step에 꼭 필요하면 `allowed_tools`에 규칙을 더하거나 사람이 직접 실행하고, 필요 없으면 step 지시를 고친다. 그다음 blocked 절차로 이어간다.
 - **`status`를 직접 `"completed"`로 바꾼 경우**: `completed_at`이 없는 `completed`는 검증 전으로 보고 다시 실행한다.
+- **`ERROR:`와 `steps` 구조 오류(`steps 가 리스트가 아니다`·`가 객체가 아니다`·`에 step 이 없다`·`의 step 이 정수가 아니다`), 겹친 step 번호, `세션이 step 번호 목록을 바꿨다`, 또는 `status` 값·`status` 없음을 출력하고 exit 1로 멈춘 경우**: `steps`는 객체의 리스트이고, 항목마다 `step`은 정수이며 겹치지 않아야 하고, `status`는 `"pending"`·`"completed"`·`"error"`·`"blocked"` 넷 중 하나여야 한다. execute.py는 상태 파일을 고치지 않는다 — 사람이 `phases/{ticket}/index.json`을 고친다. phase 브랜치가 이미 있으면 그 브랜치의 파일을 고친다. 구조 오류는 문구가 가리킨 자리(`steps[2]`는 0부터 센 셋째 항목)를 D-2의 양식대로 고치고(`"0"`처럼 따옴표가 붙은 번호는 따옴표를 뗀다), 겹친 번호는 하나씩이 되게 고치고(번호와 `step{N}.md` 파일 이름이 맞아야 한다), 넷 밖의 `status`나 빠진 `status`는 다시 돌릴 step이면 `"pending"`으로 적은 뒤 재실행한다. 실행 도중에 멈췄으면 그 앞에서 끝난 step은 이미 커밋돼 있다. `ERROR: 세션이 step 번호 목록을 바꿨다`로 멈췄으면 문구의 「세션 전」 목록과 같아지게 index의 번호와 항목을 되돌린다. 세션이 끝난 직후의 검사(구조·겹침·번호 목록)에서 멈췄으면(돌던 step의 `✓ Step N` 줄이 찍히지 않은 채 `ERROR:`가 온다. 다음 step을 고르기 전 검사에서 멈춘 경우는 직전 step의 `✓ Step N` 줄 뒤에 온다. `세션이 step 번호 목록을 바꿨다`는 늘 세션 직후 검사다) index를 고칠 때 그 step의 `status`를 `"pending"`으로 적고 `completed_at`이 있으면 지운다 — 세션이 적은 `completed_at`이 남으면 재실행이 그 step을 빌드 없이 건너뛴다. 그 step이 `phases/` 밖에 만든 변경이 커밋되지 않은 채 작업 트리에 남아 있으면 폐기하거나 stash한 뒤 재실행한다(남겨 두면 `ERROR: phases/ 밖에 커밋되지 않은 변경이 있다`로 다시 멈춘다) — 그 step부터 다시 돈다.
 - `criteria_warnings`가 있는 step은 완료여도 사람이 확인한다. 이유: 경고는 완료를 막지 않는다.
 - `scope_warnings`가 있는 step은 완료여도 사람이 확인한다. 필요한 변경이었으면 다음부터 범위에 넣고, 아니면 되돌린다.
 

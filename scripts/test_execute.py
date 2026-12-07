@@ -3151,7 +3151,7 @@ class TestCompletionGitFailureStops:
         assert "남은 변경을 모두 직접 커밋한 다음 다시 실행하라" in out
         assert "아직 커밋되지 않은 step 파일" in out and "코드 커밋이 이미 됐으면 남은 것만" in out
         assert "git diff --cached --name-only" in out
-        assert "git reset -q HEAD -- 'phases/*/step*-output.json'" in out
+        assert "git reset -q HEAD -- ':(glob)phases/**/step*-output.json'" in out
 
     def test_housekeeping_commit_failure_stops(self, executor, repo, tmp_project, capsys):
         _pre_commit(tmp_project, PHASES_NO)
@@ -5129,3 +5129,702 @@ class TestTailCutMarker:
         else:
             executor._check_cmd = cmd
             assert executor._run_check() == f"AC 검사 실패(exit 3): {cmd}\n(출력 41줄 중 마지막 40줄)\n{tail}"
+
+
+# ---------------------------------------------------------------------------
+# index 의 status·step 번호 검사 — 시작 때와 실행 루프의 매 바퀴
+# ---------------------------------------------------------------------------
+
+def _completion_repo(executor, tmp_project, monkeypatch):
+    """step 0·1 은 검증까지 끝났고(completed_at) step 2·3 이 pending 인 실제 저장소."""
+    idx = json.loads(executor._index_file.read_text())
+    for s in idx["steps"][:2]:
+        s["completed_at"] = "2026-01-01T00:00:00+09:00"
+    idx["steps"].append({"step": 3, "name": "api", "status": "pending"})
+    executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+    executor._total = 4
+    executor._build_cmd = "true"
+    return _git_init(tmp_project, monkeypatch, ".")
+
+
+def _go_all(executor):
+    try:
+        executor._execute_all_steps("")
+        executor._finalize()
+    except SystemExit as e:
+        return e.code
+    return 0
+
+
+class TestStatusCheckAtStart:
+    """status 가 pending·completed·error·blocked 넷 밖이거나 없으면 세션을 띄우기 전에 ERROR 로 멈춘다."""
+
+    def _make(self, tmp_project, steps):
+        return TestCheckBlockers()._make_executor_with_steps(tmp_project, steps)
+
+    @pytest.mark.parametrize("value", ["in_progress", "skipped", "Pending", "", None, 3])
+    def test_unknown_status_exits_1(self, tmp_project, capsys, value):
+        inst = self._make(tmp_project, [
+            {"step": 0, "name": "a", "status": "completed"},
+            {"step": 1, "name": "b", "status": value},
+            {"step": 2, "name": "c", "status": "pending"},
+        ])
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+        out = capsys.readouterr().out
+        assert "ERROR: Step 1 (b) 의 status" in out
+        assert "pending·completed·error·blocked 중 하나여야 한다" in out
+        assert json.dumps(value, ensure_ascii=False) in out
+
+    def test_missing_status_exits_1(self, tmp_project, capsys):
+        inst = self._make(tmp_project, [
+            {"step": 0, "name": "a", "status": "completed"},
+            {"step": 1, "name": "b"},
+        ])
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+        assert "ERROR: Step 1 (b) 에 status 가 없다" in capsys.readouterr().out
+
+    def test_blocked_before_unknown_exits_2(self, tmp_project):
+        inst = self._make(tmp_project, [
+            {"step": 0, "name": "a", "status": "blocked", "blocked_reason": "x"},
+            {"step": 1, "name": "b", "status": "in_progress"},
+        ])
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 2
+
+    def test_unknown_before_blocked_exits_1(self, tmp_project, capsys):
+        inst = self._make(tmp_project, [
+            {"step": 0, "name": "a", "status": "in_progress"},
+            {"step": 1, "name": "b", "status": "blocked", "blocked_reason": "x"},
+        ])
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+        assert "blocked." not in capsys.readouterr().out
+
+    def test_run_stops_before_session_and_branch(self, executor, tmp_project, monkeypatch, capsys):
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"][2]["status"] = "in_progress"
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        g = TestStartOnRunBranch._repo(tmp_project, monkeypatch)
+        before = executor._index_file.read_text()
+        executor._load_guardrails = lambda: ""
+        executor._invoke_claude = MagicMock()
+        with pytest.raises(SystemExit) as e:
+            executor.run()
+        assert e.value.code == 1
+        executor._invoke_claude.assert_not_called()
+        TestStartOnRunBranch()._no_branch(g)
+        assert executor._index_file.read_text() == before
+        assert "ERROR: Step 2 (ui) 의 status" in capsys.readouterr().out
+
+
+class TestStatusCheckInLoop:
+    """세션이 다른 step 의 status 를 바꾸면 다음 step 을 돌리기 전에 멈춘다. 완료 처리·상위 index 갱신을 하지 않는다."""
+
+    @pytest.fixture
+    def repo(self, executor, top_index, tmp_project, monkeypatch):
+        return _completion_repo(executor, tmp_project, monkeypatch)
+
+    @staticmethod
+    def _session_sets_step3(executor, change):
+        def act(root):
+            _write(root, "src/S.java", "class S {}\n")
+            idx = json.loads(executor._index_file.read_text())
+            change(idx["steps"][3])
+            executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        return _session_acts(executor, [act], "completed", summary="요약")
+
+    @pytest.mark.parametrize("value", ["in_progress", "skipped"])
+    def test_non_completed_left_is_not_phase_done(self, executor, repo, top_index, capsys, value):
+        calls = self._session_sets_step3(executor, lambda s: s.update(status=value))
+        top_before = top_index.read_text()
+        assert _go_all(executor) == 1
+        out = capsys.readouterr().out
+        assert len(calls) == 1
+        assert "All steps completed!" not in out
+        assert f'ERROR: Step 3 (api) 의 status 가 "{value}" 이다' in out
+        assert "[ABC-1234] phase 완료" not in repo("log", "--format=%s").splitlines()
+        assert "completed_at" not in json.loads(executor._index_file.read_text())
+        assert top_index.read_text() == top_before
+        assert json.loads(executor._index_file.read_text())["steps"][3]["status"] == value
+
+    def test_missing_status_mid_run(self, executor, repo, capsys):
+        calls = self._session_sets_step3(executor, lambda s: s.pop("status"))
+        assert _go_all(executor) == 1
+        assert len(calls) == 1
+        assert "ERROR: Step 3 (api) 에 status 가 없다" in capsys.readouterr().out
+
+    def test_blocked_set_by_session_on_other_step(self, executor, repo, capsys):
+        calls = self._session_sets_step3(executor, lambda s: s.update(status="blocked", blocked_reason="키"))
+        assert _go_all(executor) == 2
+        assert len(calls) == 1
+        assert "Step 3 (api) blocked." in capsys.readouterr().out
+
+    def test_all_completed_still_finishes(self, executor, repo, top_index):
+        _session_acts(executor, [lambda root: _write(root, "src/S.java", "class S {}\n")], "completed", summary="요약")
+        assert _go_all(executor) == 0
+        assert repo("log", "-1", "--format=%s").strip() == "[ABC-1234] phase 완료"
+        assert json.loads(top_index.read_text())["phases"][0]["status"] == "completed"
+
+
+class TestDuplicateStepNumber:
+    """같은 step 번호가 두 번 나오면 status 검사보다 먼저, 세션·브랜치 전에 멈춘다."""
+
+    def _make(self, tmp_project, steps):
+        return TestCheckBlockers()._make_executor_with_steps(tmp_project, steps)
+
+    def test_duplicate_exits_1(self, tmp_project, capsys):
+        inst = self._make(tmp_project, [
+            {"step": 0, "name": "a", "status": "completed"},
+            {"step": 1, "name": "b", "status": "pending"},
+            {"step": 1, "name": "c", "status": "pending"},
+        ])
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+        assert "ERROR: 겹친 step 번호: 1" in capsys.readouterr().out
+
+    def test_int_and_str_stops_at_structure(self, tmp_project, capsys):
+        # 문자열 번호는 겹침 검사 전에 구조 검사에서 멈춘다.
+        inst = self._make(tmp_project, [
+            {"step": 0, "name": "a", "status": "pending"},
+            {"step": "0", "name": "b", "status": "pending"},
+        ])
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+        assert '  ERROR: steps[1] 의 step 이 정수가 아니다: "0"\n' in capsys.readouterr().out
+
+    def test_duplicate_wins_over_blocked(self, tmp_project):
+        inst = self._make(tmp_project, [
+            {"step": 0, "name": "a", "status": "blocked", "blocked_reason": "x"},
+            {"step": 0, "name": "b", "status": "pending"},
+        ])
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+
+    def test_run_stops_before_session_and_branch(self, executor, tmp_project, monkeypatch, capsys):
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"].append({"step": 2, "name": "ui2", "status": "pending"})
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        g = TestStartOnRunBranch._repo(tmp_project, monkeypatch)
+        before = executor._index_file.read_text()
+        executor._load_guardrails = lambda: ""
+        executor._invoke_claude = MagicMock()
+        with pytest.raises(SystemExit) as e:
+            executor.run()
+        assert e.value.code == 1
+        executor._invoke_claude.assert_not_called()
+        TestStartOnRunBranch()._no_branch(g)
+        assert executor._index_file.read_text() == before
+        assert "ERROR: 겹친 step 번호: 2" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# commit_format 형식 오류·쓸 수 없는 결과 → WARN + 기본 형식
+# ---------------------------------------------------------------------------
+
+BAD_COMMIT_FORMATS = [
+    "[{ticket] {message}",   # ValueError
+    "{ticket.x} {message}",  # AttributeError
+    "{ticket:d} {message}",  # ValueError
+    "{ticket[a]} {message}",  # TypeError
+    None, 123, [],
+    "\u0000{message}",        # NUL 이 든 결과
+    "{message:.0s}",          # 빈 결과
+    "   ",                    # 공백뿐인 결과
+    "",                       # 빈 형식
+]
+
+
+class TestCommitFormatErrors:
+
+    @pytest.mark.parametrize("fmt", BAD_COMMIT_FORMATS)
+    def test_falls_back_with_warn(self, tmp_project, capsys, fmt):
+        inst = TestGitConfig()._make(tmp_project, {"commit_format": fmt})
+        assert inst._commit_msg("수정") == "[ABC-1234] 수정"
+        out = capsys.readouterr().out
+        assert out.count("WARN: commit_format") == 1
+
+    @pytest.mark.parametrize("fmt", ["{ticket:d} {message}", None, "\u0000{message}", "{message:.0s}"])
+    def test_blocked_state_commit_made(self, executor, git_repo, fmt):
+        executor._commit_format = fmt
+        _session_does(executor, "blocked", blocked_reason="API 키")
+        assert _run_step(executor) == 2
+        assert "[ABC-1234] step 2 ui 중단 기록" in git_repo("log", "--format=%s").splitlines()
+
+    def test_completion_commits_use_default(self, executor, top_index, tmp_project, monkeypatch):
+        g = _completion_repo(executor, tmp_project, monkeypatch)
+        executor._commit_format = "{ticket:d} {message}"
+        n = []
+
+        def act(root):
+            n.append(1)
+            _write(root, f"src/S{len(n)}.java", "class S {}\n")
+        _session_acts(executor, [act], "completed", summary="요약")
+        assert _go_all(executor) == 0
+        subjects = g("log", "--format=%s").splitlines()
+        for s in ["[ABC-1234] step 2 ui", "[ABC-1234] step 3 api", "[ABC-1234] phase 완료"]:
+            assert s in subjects
+
+
+# ---------------------------------------------------------------------------
+# phase 폴더 이름 — phases/ 바로 아래 한 단계. 끝의 / 하나는 뗀다.
+# ---------------------------------------------------------------------------
+
+class TestPhaseDirName:
+
+    @pytest.mark.parametrize("name", ["grp/T-1", "/", "", ".", "..", "./ABC-1234", "ABC-1234//", "ABC-1234/."])
+    def test_bad_name_exits_1(self, tmp_project, phase_dir, capsys, name):
+        grp = tmp_project / "phases" / "grp" / "T-1"  # 폴더가 실제로 있어도 멈춘다
+        grp.mkdir(parents=True)
+        (grp / "index.json").write_text(json.dumps({"phase": "T-1", "steps": []}))
+        with patch.object(ex, "ROOT", tmp_project):
+            with pytest.raises(SystemExit) as e:
+                ex.StepExecutor(name)
+        assert e.value.code == 1
+        assert "phases/ 바로 아래 한 단계" in capsys.readouterr().out
+
+    def test_absolute_path_exits_1(self, tmp_project, phase_dir, capsys):
+        with patch.object(ex, "ROOT", tmp_project):
+            with pytest.raises(SystemExit) as e:
+                ex.StepExecutor(str(phase_dir))
+        assert e.value.code == 1
+        assert "phases/ 바로 아래 한 단계" in capsys.readouterr().out
+
+    def test_trailing_slash_same_as_plain(self, tmp_project, phase_dir, top_index):
+        idx = json.loads((phase_dir / "index.json").read_text())
+        idx.pop("phase")  # phase 이름도 폴더 이름에서 온다
+        (phase_dir / "index.json").write_text(json.dumps(idx))
+        with patch.object(ex, "ROOT", tmp_project):
+            inst = ex.StepExecutor("ABC-1234/")
+        assert inst._phase_dir_name == "ABC-1234"
+        assert inst._phase_name == "ABC-1234"
+        assert inst._phase_dir == tmp_project / "phases" / "ABC-1234"
+        inst._update_top_index("completed")
+        assert json.loads(top_index.read_text())["phases"][0]["status"] == "completed"
+
+
+class TestDeepOutputNotCommitted:
+    """무시 규칙이 없어도 phases/ 아래 어느 깊이의 세션 출력 파일도 실행기 커밋에 들어가지 않는다."""
+
+    DEEP = "phases/grp/OLD/step0-output.json"
+
+    def test_step_and_phase_commits(self, executor, tmp_project, monkeypatch):
+        g = _git_init(tmp_project, monkeypatch, ".")
+        _write(tmp_project, self.DEEP, "{}")
+        _write(tmp_project, "phases/grp/OLD/index.json", "{}")
+        _write(tmp_project, "src/Ui.java", "class Ui {}\n")
+        _write(tmp_project, "src/step1-output.json", "{}")  # phases/ 밖은 세션 출력이 아니다 — 커밋된다
+        _write(tmp_project, "phases/step9-output.json", "{}")  # phases/ 바로 아래도 뺀다
+        (executor._phase_dir / "step2-output.json").write_text("{}")
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"][2]["status"] = "completed"
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        g("add", "-A")  # 세션이 해 둔 stage 도 내린다
+        executor._commit_step(2, "ui")
+        executor._finalize()
+        committed = _committed_files(g)
+        assert "src/Ui.java" in committed
+        assert "phases/grp/OLD/index.json" in committed
+        assert self.DEEP not in committed
+        assert "phases/ABC-1234/step2-output.json" not in committed
+        assert (tmp_project / self.DEEP).exists()
+        assert "src/step1-output.json" in committed
+        assert "phases/step9-output.json" not in committed
+
+    def test_guidance_command_unstages_every_depth(self, executor, tmp_project, monkeypatch, capsys):
+        """멈춤 안내가 알려 주는 내리기 명령을 그대로 돌리면 어느 깊이의 출력 파일도 stage 에서 빠진다."""
+        g = _git_init(tmp_project, monkeypatch, ".")
+        for rel in ["phases/step9-output.json", "phases/ABC-1234/step2-output.json", self.DEEP]:
+            _write(tmp_project, rel, "{}")
+        _write(tmp_project, "src/Ui.java", "class Ui {}\n")
+        _write(tmp_project, "phases/grp/OLD/index.json", "{}")
+        g("add", "-A")
+        with pytest.raises(SystemExit):
+            executor._git_ok(MagicMock(returncode=1, stderr="x"), "코드 커밋", 2, "m")
+        out = capsys.readouterr().out
+        cmd = out.split("`git reset -q HEAD -- ")[1].split("`")[0]
+        assert cmd == "':(glob)phases/**/step*-output.json'"
+        subprocess.run(f"git reset -q HEAD -- {cmd}", shell=True, cwd=tmp_project, check=True)
+        # 출력 파일만 빠지고 다른 staged 파일은 staged 로 남는다.
+        assert g("diff", "--cached", "--name-only").split() == ["phases/grp/OLD/index.json", "src/Ui.java"]
+
+
+# ---------------------------------------------------------------------------
+# index 구조 검사 — steps 는 리스트, 항목은 객체, step 은 bool 아닌 정수. 구조 → 겹침 → status 순서.
+# ---------------------------------------------------------------------------
+
+FIX_LINE = "  phases/test-phase/index.json 을 고친 뒤 다시 실행하라.\n"
+
+
+class TestIndexStructureAtStart:
+
+    @staticmethod
+    def _make_raw(tmp_project, index):
+        inst = TestCheckBlockers()._make_executor_with_steps(tmp_project, [])
+        inst._index_file.write_text(json.dumps(index))
+        steps = index.get("steps")
+        inst._total = len(steps) if isinstance(steps, list) else 0  # 머리 줄의 수와 같게 — 「Steps:」 줄을 찍지 않는다
+        return inst
+
+    def _stops(self, tmp_project, capsys, index, line):
+        inst = self._make_raw(tmp_project, index)
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+        out = capsys.readouterr().out
+        assert line + "\n" + FIX_LINE in out
+        return out
+
+    @pytest.mark.parametrize("index", [{"steps": {}}, {"steps": ""}, {"steps": None}, {"phase": "x"}],
+                             ids=["dict", "str", "null", "missing"])
+    def test_steps_not_list(self, tmp_project, capsys, index):
+        self._stops(tmp_project, capsys, index, "  ERROR: steps 가 리스트가 아니다.")
+
+    def test_item_not_object(self, tmp_project, capsys):
+        self._stops(tmp_project, capsys, {"steps": [None]}, "  ERROR: steps[0] 가 객체가 아니다.")
+
+    def test_item_without_step(self, tmp_project, capsys):
+        self._stops(tmp_project, capsys, {"steps": [
+            {"step": 0, "name": "a", "status": "completed"},
+            {"step": 1, "name": "b", "status": "completed"},
+            {"name": "c", "status": "pending"},
+        ]}, "  ERROR: steps[2] 에 step 이 없다.")
+
+    @pytest.mark.parametrize("second, shown", [("0", '"0"'), (False, "false"), (3.0, "3.0"), (None, "null")],
+                             ids=["str", "false", "float", "null"])
+    def test_step_not_int(self, tmp_project, capsys, second, shown):
+        first = 3 if second == 3.0 else 0
+        self._stops(tmp_project, capsys, {"steps": [
+            {"step": first, "name": "a", "status": "pending"},
+            {"step": second, "name": "b", "status": "pending"},
+        ]}, f"  ERROR: steps[1] 의 step 이 정수가 아니다: {shown}")
+
+    def test_structure_before_blocked(self, tmp_project, capsys):
+        self._stops(tmp_project, capsys, {"steps": [
+            {"step": 0, "name": "a", "status": "blocked", "blocked_reason": "x"},
+            {"step": True, "name": "b", "status": "pending"},
+        ]}, "  ERROR: steps[1] 의 step 이 정수가 아니다: true")
+
+    def test_empty_list_unchanged(self, tmp_project):
+        inst = self._make_raw(tmp_project, {"steps": []})
+        inst._check_blockers()  # 멈추지 않는다
+
+    @pytest.mark.parametrize("status, code", [("error", 1), ("blocked", 2)])
+    def test_error_blocked_without_name(self, tmp_project, capsys, status, code):
+        inst = self._make_raw(tmp_project, {"steps": [{"step": 0, "status": status}]})
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == code
+        assert "Step 0 (None)" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("index", [{"steps": None}, {"phase": "x"}], ids=["null", "missing"])
+    def test_init_does_not_crash(self, tmp_project, capsys, index):
+        """index 를 읽는 __init__ 은 죽지 않고, 시작 전 검사가 ERROR 로 멈춘다."""
+        d = tmp_project / "phases" / "P-1"
+        d.mkdir()
+        (d / "index.json").write_text(json.dumps(index))
+        with patch.object(ex, "ROOT", tmp_project):
+            inst = ex.StepExecutor("P-1")
+        with pytest.raises(SystemExit) as e:
+            inst._check_blockers()
+        assert e.value.code == 1
+        assert "  ERROR: steps 가 리스트가 아니다.\n  phases/P-1/index.json 을 고친 뒤 다시 실행하라.\n" \
+            in capsys.readouterr().out
+
+    @pytest.mark.parametrize("steps", [
+        {},
+        [{"step": 0, "name": "a", "status": "pending"}, {"step": False, "name": "b", "status": "pending"}],
+    ], ids=["steps-dict", "0-and-false"])
+    def test_run_stops_before_session(self, executor, tmp_project, monkeypatch, capsys, steps):
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"] = steps
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        (executor._phase_dir / "step0.md").write_text("# s0\n")
+        g = TestStartOnRunBranch._repo(tmp_project, monkeypatch)
+        executor._load_guardrails = lambda: ""
+        executor._invoke_claude = MagicMock()
+        with pytest.raises(SystemExit) as e:
+            executor.run()
+        assert e.value.code == 1
+        executor._invoke_claude.assert_not_called()
+        TestStartOnRunBranch()._no_branch(g)
+        out = capsys.readouterr().out
+        assert "All steps completed!" not in out and "  ERROR: steps" in out
+
+
+class TestIndexCheckInLoop:
+    """세션이 다른 step 을 error 로 바꾸거나 번호를 겹치게·정수가 아니게 바꾸면 다음 step 전에 멈춘다."""
+
+    @pytest.fixture
+    def repo(self, executor, top_index, tmp_project, monkeypatch):
+        return _completion_repo(executor, tmp_project, monkeypatch)
+
+    def _go(self, executor, change):
+        calls = TestStatusCheckInLoop._session_sets_step3(executor, change)
+        code = _go_all(executor)
+        assert len(calls) == 1
+        return code
+
+    def test_error_on_other_step(self, executor, repo, top_index, capsys):
+        top_before = top_index.read_text()
+        assert self._go(executor, lambda s: s.update(status="error", error_message="깨짐")) == 1
+        out = capsys.readouterr().out
+        assert "Step 3 (api) failed." in out and "깨짐" in out
+        assert top_index.read_text() == top_before
+        assert "[ABC-1234] phase 완료" not in repo("log", "--format=%s").splitlines()
+
+    # --- 세션 직후 구조·겹침 검사: 실행기가 겹친 항목에 값을 쓰거나 빌드·커밋하기 전에 멈춘다 ---
+
+    @staticmethod
+    def _session_renumbers(executor, other_pos, new_num, calls):
+        """세션 흉내: 자기 항목만(자리로 찾는다) completed 로 적고, other_pos 자리 항목의 번호를 new_num 으로 바꾼다."""
+        def fake_invoke(step, preamble, attempt):
+            calls.append(step["step"])
+            _write(Path(executor._root), f"src/S{len(calls)}.java", "class S {}\n")
+            idx = json.loads(executor._index_file.read_text())
+            own = next(i for i, s in enumerate(idx["steps"]) if s["step"] == step["step"])
+            idx["steps"][own].update(status="completed", summary="요약")
+            idx["steps"][other_pos]["step"] = new_num
+            executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+            return {}
+        executor._invoke_claude = fake_invoke
+
+    @staticmethod
+    def _count_builds(executor):
+        builds = []
+        real = executor._run_build
+
+        def counted():
+            builds.append(1)
+            return real()
+        executor._run_build = counted
+        return builds
+
+    def _stopped_untouched(self, executor, g, commits_before, builds, pos, out, line):
+        assert line + "\n  phases/ABC-1234/index.json 을 고친 뒤 다시 실행하라.\n" in out
+        other = json.loads(executor._index_file.read_text())["steps"][pos]
+        assert other["status"] != "completed" and "completed_at" not in other
+        assert g("log", "--format=%s").splitlines() == commits_before  # 코드·산출물 기록 커밋 없음
+        assert builds == []
+
+    def test_duplicate_made_by_session(self, executor, repo, top_index, capsys):
+        top_before = top_index.read_text()
+        commits_before = repo("log", "--format=%s").splitlines()
+        calls = []
+        self._session_renumbers(executor, 3, 2, calls)
+        builds = self._count_builds(executor)
+        assert _go_all(executor) == 1
+        assert calls == [2]
+        out = capsys.readouterr().out
+        assert "ERROR: 겹친 step 번호: 2" in out
+        assert top_index.read_text() == top_before
+        self._stopped_untouched(executor, repo, commits_before, builds, 3, out,
+                                "  ERROR: 겹친 step 번호: 2 — step 번호는 index 안에서 하나씩이어야 한다.")
+
+    def test_rerun_after_fixing_number(self, executor, repo, capsys):
+        """_go_all 로 돌아 run() 의 작업 트리 검사를 거치지 않는다."""
+        calls = []
+        self._session_renumbers(executor, 3, 2, calls)
+        assert _go_all(executor) == 1
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"][3]["step"] = 3  # 사용자가 번호만 고친다
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        capsys.readouterr()
+        calls2 = []
+
+        def act(root):
+            _write(root, "src/Again.java", f"class A{len(calls2)} {{}}\n")
+        _session_acts(executor, [act], "completed", summary="요약")
+        orig = executor._invoke_claude
+
+        def recorded(step, preamble, attempt):
+            calls2.append(step["step"])
+            return orig(step, preamble, attempt)
+        executor._invoke_claude = recorded
+        assert _go_all(executor) == 0
+        # 멈췄던 step 2 는 completed_at 이 없어 다시 돌고, 번호를 고친 step 3 도 실제로 돈다.
+        assert calls2 == [2, 3]
+        steps = json.loads(executor._index_file.read_text())["steps"]
+        assert all(s["status"] == "completed" and "completed_at" in s for s in steps)
+
+    @pytest.mark.parametrize("new_num, shown", [(False, "false"), (0.0, "0.0")], ids=["false", "0.0"])
+    def test_renumber_to_false_or_float(self, executor, tmp_project, monkeypatch, capsys, new_num, shown):
+        idx = json.loads(executor._index_file.read_text())
+        idx["steps"] = [{"step": 0, "name": "setup", "status": "pending"},
+                        {"step": 1, "name": "core", "status": "pending"}]
+        executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+        executor._build_cmd = "true"
+        g = _git_init(tmp_project, monkeypatch, ".")
+        commits_before = g("log", "--format=%s").splitlines()
+        calls = []
+        self._session_renumbers(executor, 1, new_num, calls)
+        builds = self._count_builds(executor)
+        assert _go_all(executor) == 1
+        assert calls == [0]
+        self._stopped_untouched(executor, g, commits_before, builds, 1, capsys.readouterr().out,
+                                f"  ERROR: steps[1] 의 step 이 정수가 아니다: {shown}")
+
+    def test_steps_not_list_after_session(self, executor, repo, capsys):
+        calls = []
+
+        def fake_invoke(step, preamble, attempt):
+            calls.append(step["step"])
+            idx = json.loads(executor._index_file.read_text())
+            idx["steps"] = {}
+            executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+            return {}
+        executor._invoke_claude = fake_invoke
+        commits_before = repo("log", "--format=%s").splitlines()
+        builds = self._count_builds(executor)
+        assert _go_all(executor) == 1  # traceback 이 아니라 SystemExit(1)
+        assert calls == [2]
+        assert "  ERROR: steps 가 리스트가 아니다.\n  phases/ABC-1234/index.json 을 고친 뒤 다시 실행하라.\n" \
+            in capsys.readouterr().out
+        assert repo("log", "--format=%s").splitlines() == commits_before
+        assert builds == []
+
+    def test_non_int_made_by_session(self, executor, repo, capsys):
+        commits_before = repo("log", "--format=%s").splitlines()
+        builds = self._count_builds(executor)
+        assert self._go(executor, lambda s: s.update(step="3")) == 1
+        out = capsys.readouterr().out
+        self._stopped_untouched(executor, repo, commits_before, builds, 3, out,
+                                '  ERROR: steps[3] 의 step 이 정수가 아니다: "3"')
+
+    # --- 세션 직후 step 번호 목록 비교: 겹치지 않게 맞바꾸거나 지우거나 덧붙여도 쓰기·빌드·커밋 전에 멈춘다 ---
+
+    @staticmethod
+    def _session_edits(executor, edit, calls):
+        """세션 흉내: step 2 세션은 steps 를 edit(steps, own, attempt) 로 고친다(own = 자기 항목 자리). 다른 step 세션은
+        자기 항목만 completed 로 적는다. 시도마다 소스 파일 하나를 쓴다."""
+        def fake_invoke(step, preamble, attempt):
+            calls.append(step["step"])
+            _write(Path(executor._root), f"src/S{len(calls)}.java", "class S {}\n")
+            idx = json.loads(executor._index_file.read_text())
+            own = next((i for i, s in enumerate(idx["steps"]) if s["step"] == step["step"]), None)
+            if own is None:
+                pass  # 앞 시도에서 자기 항목을 지웠거나 번호를 바꿨다 — 더 고치지 않는다
+            elif step["step"] == 2:
+                edit(idx["steps"], own, attempt)
+            else:
+                idx["steps"][own].update(status="completed", summary="요약")
+            executor._index_file.write_text(json.dumps(idx, ensure_ascii=False))
+            return {}
+        executor._invoke_claude = fake_invoke
+
+    @staticmethod
+    def _list_line(before, after):
+        return f"  ERROR: 세션이 step 번호 목록을 바꿨다 — 세션 전 {before}, 세션 뒤 {after}."
+
+    def _run_edit(self, executor, repo, capsys, edit):
+        commits_before = repo("log", "--format=%s").splitlines()
+        calls = []
+        self._session_edits(executor, edit, calls)
+        builds = self._count_builds(executor)
+        code = _go_all(executor)
+        return code, calls, commits_before, builds, capsys.readouterr().out
+
+    @staticmethod
+    def _swap(steps, own, attempt):
+        # 자기 항목(2)은 3·pending, 다른 pending 항목(3)은 2·completed — 번호는 겹치지 않는다.
+        steps[own].update(step=3)
+        steps[3].update(step=2, status="completed", summary="요약")
+
+    def test_swap_numbers(self, executor, repo, top_index, capsys):
+        top_before = top_index.read_text()
+        code, calls, commits_before, builds, out = self._run_edit(executor, repo, capsys, self._swap)
+        assert code == 1
+        assert calls == [2]
+        assert top_index.read_text() == top_before
+        assert all("completed_at" not in s for s in json.loads(executor._index_file.read_text())["steps"][2:])
+        self._stopped_untouched(executor, repo, commits_before, builds, 2, out,
+                                self._list_line("[0, 1, 2, 3]", "[0, 1, 3, 2]"))
+
+    def test_own_renumbered_to_99(self, executor, repo, capsys):
+        def edit(steps, own, attempt):
+            steps[own]["step"] = 99
+        code, calls, commits_before, builds, out = self._run_edit(executor, repo, capsys, edit)
+        assert code == 1
+        assert calls == [2]
+        assert not any("실패 기록" in c for c in repo("log", "--format=%s").splitlines())
+        self._stopped_untouched(executor, repo, commits_before, builds, 2, out,
+                                self._list_line("[0, 1, 2, 3]", "[0, 1, 99, 3]"))
+
+    def test_own_deleted(self, executor, repo, capsys):
+        def edit(steps, own, attempt):
+            del steps[own]
+        code, calls, commits_before, builds, out = self._run_edit(executor, repo, capsys, edit)
+        assert code == 1
+        assert calls == [2]
+        assert not any("실패 기록" in c for c in repo("log", "--format=%s").splitlines())
+        self._stopped_untouched(executor, repo, commits_before, builds, 2, out,
+                                self._list_line("[0, 1, 2, 3]", "[0, 1, 3]"))
+
+    def test_other_pending_deleted(self, executor, repo, top_index, capsys):
+        top_before = top_index.read_text()
+
+        def edit(steps, own, attempt):
+            steps[own].update(status="completed", summary="요약")
+            del steps[3]
+        code, calls, commits_before, builds, out = self._run_edit(executor, repo, capsys, edit)
+        assert code == 1
+        assert calls == [2]
+        assert "[ABC-1234] phase 완료" not in repo("log", "--format=%s").splitlines()
+        assert "All steps completed!" not in out
+        assert top_index.read_text() == top_before
+        assert "completed_at" not in json.loads(executor._index_file.read_text())["steps"][2]
+        assert _line_in(out, self._list_line("[0, 1, 2, 3]", "[0, 1, 2]"))
+        assert repo("log", "--format=%s").splitlines() == commits_before
+        assert builds == []
+
+    def test_item_appended(self, executor, repo, capsys):
+        def edit(steps, own, attempt):
+            steps[own].update(status="completed", summary="요약")
+            steps.append({"step": 4, "name": "extra", "status": "pending"})
+        code, calls, commits_before, builds, out = self._run_edit(executor, repo, capsys, edit)
+        assert code == 1
+        assert calls == [2]
+        assert "completed_at" not in json.loads(executor._index_file.read_text())["steps"][2]
+        self._stopped_untouched(executor, repo, commits_before, builds, 3, out,
+                                self._list_line("[0, 1, 2, 3]", "[0, 1, 2, 3, 4]"))
+
+    def test_swap_on_retry(self, executor, repo, capsys):
+        real = executor._run_build
+        fails = []
+
+        def fail_first():
+            if not fails:
+                fails.append(1)
+                return "AC 빌드 실패(exit 1)"
+            return real()
+
+        def edit(steps, own, attempt):
+            if attempt == 1:
+                steps[own].update(status="completed", summary="요약")
+            else:
+                self._swap(steps, own, attempt)
+        commits_before = repo("log", "--format=%s").splitlines()
+        calls = []
+        self._session_edits(executor, edit, calls)
+        executor._run_build = fail_first
+        builds = self._count_builds(executor)
+        code = _go_all(executor)
+        out = capsys.readouterr().out
+        assert code == 1
+        assert calls == [2, 2]
+        assert builds == [1]  # 1회차 빌드뿐
+        assert repo("log", "--format=%s").splitlines() == commits_before
+        assert all("completed_at" not in s for s in json.loads(executor._index_file.read_text())["steps"][2:])
+        assert _line_in(out, self._list_line("[0, 1, 2, 3]", "[0, 1, 3, 2]"))
+
+
+def _line_in(out, line):
+    return line + "\n  phases/ABC-1234/index.json 을 고친 뒤 다시 실행하라.\n" in out

@@ -600,6 +600,62 @@ EOF
 case_hj_bad zv 'commands.compile 끝 CRLF' '줄바꿈' <<'EOF'
 {"commands": {"compile": "echo ok >./hj.called; true\r\n"}}
 EOF
+# zw1~zw7: commands.compile 이 주석뿐(앞의 공백·탭을 건너뛴 첫 글자가 `#`)이면 돌리지 않는다. 경고는 전문을 본다.
+# zw6·zw7: compile_status 가 unverified·모르는 값이어도 주석뿐 경고가 먼저다.
+COMMENT_ONLY='compile-gate: .claude/harness.json 의 commands.compile 이 커맨드 없이 주석만 있어 컴파일을 검사하지 못했습니다(통과).'
+case_hj_bad zw1 'commands.compile 이 주석뿐' "$COMMENT_ONLY" <<'EOF'
+{"commands": {"compile": "# 미정"}}
+EOF
+case_hj_bad zw2 'commands.compile 이 공백 뒤 주석' "$COMMENT_ONLY" <<'EOF'
+{"commands": {"compile": "  # x"}}
+EOF
+case_hj_bad zw3 'commands.compile 이 탭 뒤 주석' "$COMMENT_ONLY" <<'EOF'
+{"commands": {"compile": "\t# echo ok >./hj.called"}}
+EOF
+case_hj_bad zw4 'commands.compile 이 # 한 글자' "$COMMENT_ONLY" <<'EOF'
+{"commands": {"compile": "#"}}
+EOF
+case_hj_bad zw5 'commands.compile 이 공백·탭 섞인 뒤 주석' "$COMMENT_ONLY" <<'EOF'
+{"commands": {"compile": " \t \t# echo ok >./hj.called"}}
+EOF
+case_hj_bad zw6 '주석뿐 + compile_status unverified' "$COMMENT_ONLY" <<'EOF'
+{"commands": {"compile": "# 미정"}, "compile_status": "unverified"}
+EOF
+case_hj_bad zw7 '주석뿐 + compile_status 가 모르는 값' "$COMMENT_ONLY" <<'EOF'
+{"commands": {"compile": "# 미정"}, "compile_status": "no-tests"}
+EOF
+# zw8: 주석으로 시작해도 줄바꿈이 있으면 줄바꿈 경고가 먼저다.
+case_hj_bad zw8 '주석으로 시작 + 가운데 LF' '줄바꿈' <<'EOF'
+{"commands": {"compile": "# a\necho ok >./hj.called"}}
+EOF
+# zw9·zw10: 커맨드 뒤의 주석은 주석뿐이 아니다. 전처럼 돌린다.
+if hj_proj zw9 <<'EOF'
+{"commands": {"compile": "  echo ok >./hj.called # 설명"}}
+EOF
+then
+  stop_json "$d" false
+  run_same "$d"
+  check zw9 0 '앞 공백 + 커맨드 + 뒤 주석 → 실행, 통과'
+  out_empty zw9
+  err_empty zw9
+  called zw9 "$d/hj.called" 'commands.compile'
+  hj_others_not_called zw9
+else
+  ng 'zw9 시험 준비 실패'
+fi
+if hj_proj zw10 <<'EOF'
+{"commands": {"compile": "true # 설명"}}
+EOF
+then
+  stop_json "$d" false
+  run_same "$d"
+  check zw10 0 'true + 뒤 주석 → 실행, 통과'
+  out_empty zw10
+  err_empty zw10
+  hj_others_not_called zw10
+else
+  ng 'zw10 시험 준비 실패'
+fi
 
 # zp: compile_status 키가 없으면 verified 로 본다
 if hj_proj zp <<'EOF'

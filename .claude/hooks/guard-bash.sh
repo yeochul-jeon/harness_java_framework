@@ -49,7 +49,7 @@ releasable() {
   done
 }
 
-printf '%s\n' "$cmd" | grep -qE 'rm\s+-rf|git\s+push\s+--force|git\s+reset\s+--hard|[Dd][Rr][Oo][Pp]\s+[Tt][Aa][Bb][Ll][Ee]'
+printf '%s\n' "$cmd" | grep -qE 'rm\s+-rf|git\s+push\s+--force|git\s+reset\s+--hard|[Dd][Rr][Oo][Pp](\s|/\*([^*]|\*+[^*/])*\*+/)+[Tt][Aa][Bb][Ll][Ee]'
 rc=$?
 # 정규식이 맞았어도 풀어 주기 꼴이고 테이블 삭제 문구를 뺀 세 패턴이 맞지 않으면(rc 1) 정규식이 통과시킨 것으로 본다.
 # 세 패턴이 맞거나 grep 이 실패하면 그대로 차단한다.

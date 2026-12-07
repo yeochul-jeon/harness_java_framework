@@ -31,6 +31,7 @@ compile_cmd=
 # compile_status 키가 없으면 verified 로 본다. 값이 하나가 아닌 파일(빈 파일, 값 뒤가 잘린 파일)은 읽기 실패로 본다.
 # 공백뿐인지는 jq 정규식 없이 본다(공백·탭·LF·CR).
 # 커맨드는 한 줄이다. 공백뿐이 아닌 값에 줄바꿈(LF·CR)이 있으면 쓰지 않는다.
+# 앞의 공백·탭을 건너뛴 첫 글자가 # 이면 커맨드 없이 주석뿐이다. 돌리지 않는다.
 if [ -e ./.claude/harness.json ]; then
   if ! kind=$(jq -rs '
     if length != 1 then "unreadable"
@@ -39,6 +40,7 @@ if [ -e ./.claude/harness.json ]; then
         else (.commands | if type == "object" then .compile else null end) as $c
           | if ($c | type) != "string" or ($c | explode | all(.[]; . == 32 or . == 9 or . == 10 or . == 13)) then "nocompile"
             elif ($c | explode | any(.[]; . == 10 or . == 13)) then "newline"
+            elif ($c | explode | map(select(. != 32 and . != 9)) | .[0]) == 35 then "comment"
             elif has("compile_status") | not then "run:" + $c
             elif .compile_status == "verified" then "run:" + $c
             elif .compile_status == "unverified" then "unverified"
@@ -66,6 +68,10 @@ if [ -e ./.claude/harness.json ]; then
       ;;
     newline)
       echo 'compile-gate: .claude/harness.json 의 commands.compile 에 줄바꿈이 있어 컴파일을 검사하지 못했습니다(통과).' >&2
+      exit 1
+      ;;
+    comment)
+      echo 'compile-gate: .claude/harness.json 의 commands.compile 이 커맨드 없이 주석만 있어 컴파일을 검사하지 못했습니다(통과).' >&2
       exit 1
       ;;
     badstatus)

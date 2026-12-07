@@ -360,6 +360,7 @@ else
   spy_case x17 2 0 "grep -i-filter 'drop table' x" '짧은 옵션 묶음 안의 -: python3 를 부르지 않고 차단'
   spy_case x18 2 0 "grep -i -e-config 'drop table' x" '둘째 옵션 낱말 안의 -: python3 를 부르지 않고 차단'
   spy_case x19 0 1 "grep -i 'drop table' my-notes/a-b.md" '- 가 든 파일 이름(- 로 시작하지 않는 낱말): python3 를 부르고 통과'
+  spy_case x20 2 0 "grep 'drop/**/table' docs/x.md" '두 낱말 사이에 블록 주석 꼴이 든 grep 문구 명령: python3 를 부르지 않고 차단'
 fi
 
 # r, s: 로캘·PYTHONIOENCODING 에 기대지 않는다. 한글이 든 명령과 한글 이유 문구가 오간다.
@@ -672,6 +673,10 @@ guard_case M46 2 0 "sh <<'EOF'${NL}cat <<'X'${NL}# a; git push -f${NL}X${NL}EOF"
 guard_case M47 2 2 "sh <<'EOF'${NL}cat <<'X'${NL}# don't${NL}X${NL}git push -f${NL}EOF"
 guard_case M48 2 '?' 'ls *(#qN); git push -f'
 guard_case M49 0 2 "(( v = ##a )); git push -f origin main${NL}# don't"
+guard_case M50 1 2 "git push -f origin \"\$(git branch --show-current)\" # don't"
+guard_case M51 1 2 "git push -f origin \${BR} # it's"
+guard_case M52 1 2 "git push -f origin \`git branch --show-current\` # don't"
+guard_case M53 1 2 "rm -fr \"\$(pwd)/build\" # don't"
 
 # 테이블 삭제 문구가 든 검색 명령
 guard_case N1 2 0 "grep -i 'drop table' a.sql | grep -v x"
@@ -713,6 +718,38 @@ guard_case N36 2 '?' "grep -i-filter 'drop table' x"
 guard_case N37 2 '?' "grep -i -e-config 'drop table' x"
 guard_case N38 0 '?' "grep -Q -e 'drop table'"
 guard_case N39 0 0 "grep -e' drop table' x"
+
+# 테이블 삭제 문구의 두 낱말 사이에 블록 주석이 낀 꼴과, 정규식이 놓치는 꼴
+guard_case P1 2 2 "psql -c 'drop/**/table t'"
+guard_case P2 2 2 "psql -c 'drop/* x */table t'"
+guard_case P3 2 2 "psql -c 'drop /**/ table t'"
+guard_case P4 2 2 "psql -c 'drop/***/table t'"
+guard_case P5 2 2 "psql -c 'drop/* a*b */table t'"
+guard_case P6 2 2 "psql -c 'drop/* a/b */table t'"
+guard_case P7 2 2 "psql -c 'drop/**//* x */table t'"
+guard_case P8 0 0 "psql -c 'drop/x/table t'"
+guard_case P9 0 0 "psql -c 'drop/* table t'"
+guard_case P10 2 0 'ls drop/**/table'
+guard_case P11 2 0 'cp drop/*.sql dst/*/table'
+guard_case P12 2 0 "grep 'drop/**/table' docs/x.md"
+guard_case P13 2 0 "echo 'drop/**/table t'"
+guard_case P14 2 0 "git commit -m 'drop /* x */ table t'"
+guard_case P15 0 2 "psql -c 'drop/* a /* b */ c */table t'"
+guard_case P16 0 2 "psql -c 'drop/* a${NL}b */table t'"
+guard_case P17 0 2 "psql -c 'drop${NL}table t'"
+guard_case P18 0 2 "psql -c 'drop -- x${NL}table t'"
+guard_case P19 0 2 "mysql -e 'drop temporary table t'"
+guard_case P20 0 2 "psql -c 'drop '\"table t\""
+guard_case P21 0 2 "psql db <<'EOF'${NL}drop${NL}table t;${NL}EOF"
+guard_case P22 2 0 'ls src/backdrop/**/tables.tsx'
+guard_case P23 2 0 'javac src/drop/*.java && ls build/*/table.class'
+guard_case P24 2 0 'echo x # drop /* note */ table'
+guard_case P25 2 0 'stat "./xdrop/* assets */tables/a.png"'
+guard_case P26 0 2 "mysql -e 'drop /*!50000 table */ t'"
+guard_case P27 0 2 "mysql -e 'drop # x${NL}table t'"
+guard_case P28 0 2 "psql -c \"drop/* a \\${NL}*/table t\""
+guard_case P29 0 2 "psql -c \$'drop\\ttable t'"
+guard_case P30 0 2 'psql -c drop\ table\ t'
 
 # 사례표 대조: 표의 「사례·지금·바라는 값」 세 칸과 위 호출의 인자가 같은 집합인지 본다.
 # 이스케이프한 `\|` 를 지운 뒤 칸을 센다. 다섯 칸이 아닌 행은 「읽지 못한 값」으로 잡힌다. 명령 칸의 내용은 읽지 않는다.

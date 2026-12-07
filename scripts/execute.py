@@ -113,6 +113,14 @@ class StepExecutor:
     TZ = timezone(timedelta(hours=9))
 
     def __init__(self, phase_dir_name: str, *, auto_push: bool = False):
+        # 끝의 / 하나는 셸 자동 완성이 붙인 것으로 보고 뗀다. 남은 이름은 phases/ 바로 아래 한 단계여야 한다 —
+        # 깊은 폴더면 세션 출력 파일 제외·상위 index 갱신이 이 이름과 맞지 않는다.
+        name = phase_dir_name[:-1] if phase_dir_name.endswith("/") else phase_dir_name
+        if name in ("", ".", "..") or "/" in name:
+            print(f"ERROR: phase 폴더 이름 '{phase_dir_name}' 은 쓸 수 없다 — phases/ 바로 아래 한 단계 폴더 이름이어야 한다"
+                  f"(끝의 / 하나는 뗀다).")
+            sys.exit(1)
+        phase_dir_name = name
         self._root = str(ROOT)
         self._phases_dir = ROOT / "phases"
         self._phase_dir = self._phases_dir / phase_dir_name
@@ -136,7 +144,9 @@ class StepExecutor:
         idx = self._read_json(self._index_file)
         self._project = idx.get("project", "project")
         self._phase_name = idx.get("phase", phase_dir_name)
-        self._total = len(idx["steps"])
+        # 머리 줄에만 쓰는 수다. steps 가 리스트가 아니면 0 으로 두고, 시작 전 검사(_check_blockers)가 ERROR 로 멈춘다.
+        steps = idx.get("steps")
+        self._total = len(steps) if isinstance(steps, list) else 0
 
         git_cfg = idx.get("git") or {}
         self._branch_prefix = git_cfg.get("branch_prefix", self.DEFAULT_BRANCH_PREFIX)
@@ -183,12 +193,18 @@ class StepExecutor:
         return f"{self._branch_prefix}{self._phase_name}"
 
     def _commit_msg(self, message: str) -> str:
-        try:
-            return self._commit_format.format(ticket=self._phase_name, message=message)
-        except (KeyError, IndexError):
-            # commit_format 오타로 step 실행 도중 죽는 것을 막는다.
-            print(f"  WARN: commit_format '{self._commit_format}' 형식 오류 — 기본값 사용")
-            return self.DEFAULT_COMMIT_FORMAT.format(ticket=self._phase_name, message=message)
+        # commit_format 오타로 step 실행 도중 죽는 것을 막는다. 문자열이 아니거나, 결과가 비었거나 공백뿐이거나
+        # NUL 을 품어 git commit -m 이 받지 못하는 값도 같은 길로 간다.
+        msg = None
+        if isinstance(self._commit_format, str):
+            try:
+                msg = self._commit_format.format(ticket=self._phase_name, message=message)
+            except (KeyError, IndexError, ValueError, AttributeError, TypeError):
+                pass
+        if msg is not None and msg.strip() and "\0" not in msg:
+            return msg
+        print(f"  WARN: commit_format '{self._commit_format}' 형식 오류 — 기본값 사용")
+        return self.DEFAULT_COMMIT_FORMAT.format(ticket=self._phase_name, message=message)
 
     SUMMARY_MARKS = ("막다른 길:", "미확인:")
 
@@ -750,7 +766,7 @@ class StepExecutor:
             print(f"    phases/ 아래의 상태 파일({files})과 아직 커밋되지 않은 step 파일도 넣는다. "
                   f"코드 커밋이 이미 됐으면 남은 것만 커밋하면 된다.")
             print("    세션 출력 step*-output.json 은 넣지 않는다 — 스테이징돼 있으면(`git diff --cached --name-only` 로 확인) "
-                  "`git reset -q HEAD -- 'phases/*/step*-output.json'` 으로 내린다(파일은 남는다).")
+                  "`git reset -q HEAD -- ':(glob)phases/**/step*-output.json'` 으로 내린다(파일은 남는다).")
             print("    변경을 버리지 마라 — 버리면 completed 로 적힌 step 의 코드가 없는 상태가 된다.")
         sys.exit(1)
 
@@ -758,11 +774,11 @@ class StepExecutor:
         """작업 트리 전체를 stage 하되 모든 phase 의 세션 출력 파일(stepN-output.json)은 뺀다.
         설치한 프로젝트에 무시 규칙이 없어도 커밋에 들어가지 않게 하고, 세션이 미리 stage 해 둔 것도 내린다.
         실패하면 멈춘다(_git_ok) — step_num·msg 는 그 안내에 쓴다."""
-        outputs = "phases/*/step*-output.json"
+        outputs = "phases/**/step*-output.json"  # 어느 깊이든 — 다른 폴더에 남은 옛 출력도 뺀다
         self._git_ok(self._run_git("add", "-A", "--", ".", f":(exclude,glob){outputs}"),
                      "git add -A", step_num, msg)
         self._git_ok(self._run_git("reset", "-q", "HEAD", "--", f":(glob){outputs}"),
-                     f"세션 출력 파일 내리기(git reset {outputs})", step_num, msg)
+                     f"세션 출력 파일 내리기(git reset -q HEAD -- ':(glob){outputs}')", step_num, msg)
 
     def _staged(self, step_num: Optional[int], msg: str) -> bool:
         """stage 된 변경이 있는지. git diff --cached --quiet 의 0 = 없음, 1 = 있음, 그 밖은 실패라 멈춘다."""
@@ -1197,22 +1213,61 @@ class StepExecutor:
 
     def _check_blockers(self):
         index = self._read_json(self._index_file)
-        steps = len(index["steps"])
-        if steps != self._total:
+        steps = index.get("steps")
+        if isinstance(steps, list) and len(steps) != self._total:
             # 머리 줄은 브랜치 전환 전 index 로 찍는다 — 전환한 브랜치의 index 에서 센 수가 다르면 알리고 맞춘다.
-            print(f"  Steps: {steps} (브랜치 {self._branch_name()} 의 index 기준)")
-            self._total = steps
+            print(f"  Steps: {len(steps)} (브랜치 {self._branch_name()} 의 index 기준)")
+            self._total = len(steps)
+        self._check_index(index)
+
+    STATUSES = ("pending", "completed", "error", "blocked")
+
+    def _index_error(self, text: str):
+        print(f"\n  ERROR: {text}")
+        print(f"  phases/{self._phase_dir_name}/index.json 을 고친 뒤 다시 실행하라.")
+        sys.exit(1)
+
+    def _check_index(self, index: dict):
+        """구조 → 겹친 번호 → status 순서로 보고 처음 걸린 것에서 멈춘다.
+        status: step 순서대로 error → exit 1, blocked → exit 2, 넷 밖 값·status 없음 → exit 1. 그 밖은 모두 exit 1.
+        시작 때와 실행 루프의 매 바퀴에 부른다 — 세션이 다른 step 의 status·번호를 바꿔도 다음 step 전에 멈춘다."""
+        self._check_index_shape(index)
         for s in index["steps"]:
-            if s["status"] == "error":
-                print(f"\n  ✗ Step {s['step']} ({s['name']}) failed.")
+            if s.get("status") == "error":
+                print(f"\n  ✗ Step {s['step']} ({s.get('name')}) failed.")
                 print(f"  Error: {s.get('error_message', 'unknown')}")
                 print(f"  Fix and reset status to 'pending' to retry.")
                 sys.exit(1)
-            if s["status"] == "blocked":
-                print(f"\n  ⏸ Step {s['step']} ({s['name']}) blocked.")
+            if s.get("status") == "blocked":
+                print(f"\n  ⏸ Step {s['step']} ({s.get('name')}) blocked.")
                 print(f"  Reason: {s.get('blocked_reason', 'unknown')}")
                 print(f"  Resolve and reset status to 'pending' to retry.")
                 sys.exit(2)
+            if s.get("status") not in self.STATUSES:
+                if "status" in s:
+                    what = f"의 status 가 {json.dumps(s['status'], ensure_ascii=False)} 이다"
+                else:
+                    what = "에 status 가 없다"
+                self._index_error(f"Step {s['step']} ({s.get('name')}) {what} — "
+                                  f"pending·completed·error·blocked 중 하나여야 한다.")
+
+    def _check_index_shape(self, index: dict):
+        """구조 → 겹친 번호만 본다. 구조: steps 는 리스트, 항목은 객체, step 은 bool 이 아닌 정수. 빈 리스트는 통과한다.
+        세션 직후에도 부른다 — 실행기가 step 번호로 찾아 쓰기 전에 멈춘다(status 는 세션이 적은 값대로 판정 경로로 간다)."""
+        steps = index.get("steps")
+        if not isinstance(steps, list):
+            self._index_error("steps 가 리스트가 아니다.")
+        for i, s in enumerate(steps):
+            if not isinstance(s, dict):
+                self._index_error(f"steps[{i}] 가 객체가 아니다.")
+            if "step" not in s:
+                self._index_error(f"steps[{i}] 에 step 이 없다.")
+            if not isinstance(s["step"], int) or isinstance(s["step"], bool):
+                self._index_error(f"steps[{i}] 의 step 이 정수가 아니다: {json.dumps(s['step'], ensure_ascii=False)}")
+        nums = [s["step"] for s in steps]
+        dup = list(dict.fromkeys(str(n) for n in nums if nums.count(n) > 1))
+        if dup:
+            self._index_error(f"겹친 step 번호: {', '.join(dup)} — step 번호는 index 안에서 하나씩이어야 한다.")
 
     def _ensure_created_at(self):
         index = self._read_json(self._index_file)
@@ -1250,6 +1305,7 @@ class StepExecutor:
         for attempt in range(1, self.MAX_RETRIES + 1):
             index = self._read_json(self._index_file)
             tools_before = index.get("allowed_tools", no_field)
+            nums_before = [s["step"] for s in index["steps"]]  # 세션 뒤 번호 목록과 자리 순서까지 비교한다
             step_context = self._build_step_context(index)
             preamble = self._build_preamble(guardrails, step_context, prev_error)
 
@@ -1318,6 +1374,14 @@ class StepExecutor:
                         s.pop("report_warnings", None)  # 리포트 대조 경고는 완료되는 시도의 값만 남긴다
             else:
                 index = self._read_json(self._index_file)
+                # 세션이 다른 step 의 번호를 겹치게 바꿨으면 아래에서 step 번호로 찾아 쓰는 값이 두 항목에 들어간다 —
+                # 쓰기·빌드·커밋 전에 멈춘다. status 는 보지 않는다(세션이 적은 blocked·error 는 아래 판정으로 간다).
+                self._check_index_shape(index)
+                # 겹치지 않게 맞바꾸거나 지우거나 덧붙인 번호도 실행기가 엉뚱한 항목에 쓰게 만든다 — 같은 때 멈춘다.
+                nums_after = [s["step"] for s in index["steps"]]
+                if nums_after != nums_before:
+                    self._index_error(f"세션이 step 번호 목록을 바꿨다 — 세션 전 {json.dumps(nums_before)}, "
+                                      f"세션 뒤 {json.dumps(nums_after)}.")
                 status = next((s.get("status", "pending") for s in index["steps"] if s["step"] == step_num), "pending")
                 # 리포트 대조 경고는 완료되는 시도의 값만 남긴다 — 아래 되돌리기 쓰기를 포함해 index 를 쓰기 전에 지운다.
                 for s in index["steps"]:
@@ -1477,6 +1541,7 @@ class StepExecutor:
     def _execute_all_steps(self, guardrails: str):
         while True:
             index = self._read_json(self._index_file)
+            self._check_index(index)
             # completed_at 은 빌드 통과 뒤 실행기만 쓴다. 없으면 검증 전에 실행기가 멈춘 step 이다 — 다시 돈다.
             unverified = [s for s in index["steps"] if s["status"] == "completed" and "completed_at" not in s]
             for s in unverified:

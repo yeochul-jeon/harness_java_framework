@@ -7,7 +7,7 @@
 
 **형식:** `{branch_prefix}{ticket}` — 기본값 `feature/ABC-1234`
 
-`ticket`은 `phases/` 아래 task 디렉토리명이며, 곧 실행 인자다.
+`ticket`은 `phases/` 바로 아래 한 단계의 task 디렉토리명이며, 곧 실행 인자다.
 
 ```bash
 python3 scripts/execute.py ABC-1234   # → feature/ABC-1234 브랜치에서 작업
@@ -54,7 +54,7 @@ step 커밋은 `execute.py`가 한다. step을 수행하는 세션은 커밋하�
 | 필드 | 기본값 | 설명 |
 |------|--------|------|
 | `branch_prefix` | `feature/` | 브랜치명 접두사. 빈 문자열이면 티켓명이 곧 브랜치명 |
-| `commit_format` | `[{ticket}] {message}` | `{ticket}`, `{message}` 두 placeholder를 지원한다 |
+| `commit_format` | `[{ticket}] {message}` | `{ticket}`, `{message}` 두 placeholder를 지원한다. 형식 오류이거나 문자열이 아니거나, 만든 메시지가 비었거나 공백뿐이거나 NUL을 포함하면 경고를 찍고 기본 형식으로 커밋한다 |
 
 Jira를 쓰지 않는 프로젝트는 티켓 대신 임의의 slug를 디렉토리명으로 쓰면 된다
 (`phases/order-cancel/` → `feature/order-cancel`).
