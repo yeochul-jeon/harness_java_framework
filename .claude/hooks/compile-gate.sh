@@ -1,6 +1,10 @@
 #!/bin/sh
 # Stop 훅: 프로젝트 루트에서 컴파일을 돌린다. 실패하면 stdout 에 {"decision":"block","reason":…} 을 내고 exit 0(차단).
 # exit 1 = 검사 못함(경고 후 통과). stdout 에는 그 JSON 말고 아무것도 쓰지 않는다.
+# 환경 변수 HARNESS_COMPILE_GATE 가 정확히 off 면 아무것도 하지 않고 무출력 exit 0(README 「컴파일 검증 hook」).
+if [ "${HARNESS_COMPILE_GATE-}" = off ]; then
+  exit 0
+fi
 if ! command -v jq >/dev/null 2>&1; then
   echo 'compile-gate: jq 가 없어 컴파일을 검사하지 못했습니다(통과).' >&2
   exit 1

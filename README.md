@@ -190,7 +190,7 @@ Claude가 응답을 끝낼 때마다 프로젝트 루트에서 컴파일 커맨�
 
 - 한 번 막은 뒤 이어진 응답은 다시 검사하지 않는다. 다음 입력 뒤에 다시 검사한다.
 - 컴파일이 원래 깨져 있는 저장소에서는 응답마다 컴파일 1회와 추가 응답 1회가 더 든다.
-  먼저 컴파일을 고치거나, 고칠 때까지 `.claude/settings.json`의 Stop 항목을 빼 둔다.
+  먼저 컴파일을 고치거나, 고칠 때까지 아래 「끄기」대로 끈다.
 - 컴파일이 600초를 넘거나 jq가 없으면 검사 없이 통과한다.
 - `.claude/harness.json`이 있으면 그 파일의 `commands.compile`을 돌린다. 이 값에 적힌 커맨드는 응답이 끝날 때마다 프로젝트 루트에서 그대로 실행된다.
   `compile_status`가 `unverified`면 커맨드 값 검사를 지난 뒤 컴파일을 돌리지 않고 검사하지 않았다는 경고를 내고 통과한다.
@@ -202,6 +202,22 @@ Claude가 응답을 끝낼 때마다 프로젝트 루트에서 컴파일 커맨�
 - 다른 빌드 도구를 쓰는 프로젝트는 `commands.compile`에 그 도구의 컴파일 커맨드를 적는다.
 - 항상 프로젝트 루트에서 컴파일한다. 세션 중 worktree로 옮겨도 세션을 시작한 프로젝트 루트를 컴파일한다.
 - `execute.py`가 띄우는 step 세션에서도 돈다.
+
+### 끄기
+
+환경 변수 `HARNESS_COMPILE_GATE`의 값이 정확히 `off`이면 이 hook은 컴파일하지 않고 아무것도 출력하지 않은 채 통과한다.
+다른 값(`OFF`, `0`, `false`, 빈 값, 앞뒤에 공백이 붙은 `off` 등)이면 평소대로 검사한다. 위험 커맨드 차단 hook은 꺼지지 않는다.
+
+- 이 프로젝트에서 나만 끄려면 `.claude/settings.local.json`에 적는다.
+  ```json
+  { "env": { "HARNESS_COMPILE_GATE": "off" } }
+  ```
+  이 파일을 손으로 만들었으면 프로젝트의 `.gitignore`(또는 `.git/info/exclude`)에 `.claude/settings.local.json`을 넣는다. Claude Code가 직접 만든 파일만 git에서 자동으로 빠진다(Claude Code 문서 기준).
+  무시되지 않은 채 남으면 `execute.py`가 커밋되지 않은 변경으로 보고 시작하지 않는다.
+- 한 번만 끄려면 `HARNESS_COMPILE_GATE=off claude`로 띄운다. 터미널에서 띄운 세션에서는 settings 파일의 `env` 값이 셸의 값보다 우선하므로, `settings.local.json`에 `off`를 둔 채로는 셸에서 다른 값을 줘도 켜지지 않는다.
+- `.claude/settings.json`의 `env`에 넣으면 이 저장소를 쓰는 모두에게 꺼진다. 권하지 않는다.
+- 세션 중에 값을 넣거나 바꾸면 파일을 저장할 때 반영되고, 키를 지우면 다음 세션부터 반영된다(Claude Code 문서 기준, 직접 확인하지 않음). 세션 중에 다시 켜려면 키를 지우지 말고 값을 `""`로 바꾼다. 확실한 적용은 새 세션이다.
+- 끄면 `execute.py`의 step 세션에서도 꺼진다. step을 완료로 칠 때의 빌드(`commands.build`)는 `execute.py`가 세션 밖에서 돌리므로 그대로다. 잃는 것은 응답이 끝날 때마다 컴파일 오류를 Claude에게 돌려주는 것이다.
 
 ## 커맨드 데이터 파일
 
@@ -332,7 +348,9 @@ Gradle(8.2.1 wrapper) + Spring Boot 3.1.3 + JDK 17 샘플 프로젝트에서 실
   - 실제 프로젝트 사용(v0.34.2, 작업 5건): 실제 프로젝트의 작업 5건을 `execute.py`로 끝까지 돌려, 실행기·hook 결함 때문에 사람이 손댄 일이 0회인 것. 사람이 손댄 일은 1회였고, step 파일이 step 세션에 없는 Grep 도구를 쓰라고 적은 것이 원인이었다. 실행기의 재시도는 5건 모두 0회였다. 이 세션들은 개인 전역 지침·자동 메모리·개인 플러그인 도구를 함께 읽었고, 모델·effort는 고정하지 않았다
   - 개인 설정을 뺀 실행(v0.34.2, 1회, Claude Code 2.1.341, macOS): 새 설정 폴더(`CLAUDE_CONFIG_DIR`)와 비운 환경 변수(`env -i`)로 띄우고 모델(`ANTHROPIC_MODEL=claude-opus-5-5`)·effort(`CLAUDE_CODE_EFFORT_LEVEL=high`)를 환경 변수로 고정해, 홈 폴더 밖에 둔 이 샘플에서 손으로 쓴 step 2개짜리 phase를 돌렸다. 세션 3개 모두 지침 파일이 샘플의 `CLAUDE.md`·`.claude/harness.json`·`.claude/ratchet.md`뿐이고 개인 hook 기록이 없는 것, step 1의 검사가 첫 호출에서 일부러 실패하자 `AC 검사 실패(exit 1)` 뒤 둘째 시도에서 완료한 것, 실행기가 exit 0으로 끝나고 커밋 5개가 생긴 것, 컴파일 검증 hook이 step 세션마다 돈 것, 허용 목록 밖 Bash 2건이 거부되고 세션이 우회하지 않은 것. claude.ai 계정의 커넥터와 계정에 동기화된 플러그인 skill은 설정 폴더를 바꿔도 남았다(세션들은 쓰지 않았다). `env -i`로 띄울 때 `USER`·`LOGNAME`이 없으면 키체인의 로그인 정보를 읽지 못했다
   - 세션이 프로젝트 `CLAUDE.md`를 메모리 파일로 읽는 것은 작업 폴더에 따라 다르다: 임시 폴더(`/private/tmp`) 아래의 저장소에서는 `claude -p` 세션의 메모리 파일 목록에 프로젝트 `CLAUDE.md`가 없었다(git 저장소인지와 무관, 실험으로 재현). 위 샘플 실행들은 이 조건이었고, step 세션은 `execute.py`가 프롬프트에 넣은 `CLAUDE.md` 전문으로 프로젝트 규칙을 읽었다. 실제 프로젝트의 step 세션 10개는 모두 프로젝트 `CLAUDE.md`·`.claude/ratchet.md`를 메모리로 읽었고, 이때 `CLAUDE.md`는 메모리와 프롬프트로 두 번 실린다. 홈 폴더 아래의 저장소에서는 설정 폴더를 바꿔도 개인 `~/.claude/CLAUDE.md`가 프로젝트 메모리로 실렸다(1회)
+  - 컴파일 검증 hook 끄기의 설정 전달(v1.1.0, `claude -p` 4회, Claude Code 2.1.341, macOS): `.claude/settings.local.json`의 `env`에 적은 `HARNESS_COMPILE_GATE` 값이 Stop hook 프로세스에 전달되는 것, 셸에서 같은 변수를 다른 값으로 줘도 settings 파일의 값이 전달되는 것, settings 파일에 값이 없을 때 셸에서 준 값이 전달되는 것. 이때 Stop hook은 값만 기록하는 시험용 hook이었다
 - 확인하지 않음
+  - 컴파일 검증 hook 끄기의 나머지: 대화형 세션에서의 전달과 우선순위, 세션 중 설정을 바꿨을 때의 반영, 데스크톱 앱에서 띄운 세션의 우선순위, `execute.py`로 띄운 step 세션에서 꺼지는 것(`claude -p`에 설정 인자를 따로 주지 않는 것은 코드로만 확인). 값 판정과 무출력 통과는 단위 시험으로만 확인
   - 앱 실행 확인의 나머지: `/run-skill-generator`가 늘 같은 꼴로 만드는지(1회만 봤다), default·acceptEdits 권한 모드에서의 승인 창 흐름, 앱 실행 확인이 든 step을 `/harness`가 만들고 그 step을 `execute.py`로 끝까지 돌린 실행, v0.33.1에서 고친 문장대로 되는지(앱 실행 결과를 완료 기준으로 적을 때 `/harness`가 skill 경로·호출 한 줄·멈출 조건을 step에 넣는 것, `allowed_tools`를 인자까지 그대로 적는 것, 세션 시간이 모자랄 때의 `미확인`), 앱 실행 결과를 「보여야 하는 것」에 적고 호출이 허용된 step이 완료되는 것, 포트가 이미 쓰이는 경우, 스크립트가 세션 한도를 넘기는 경우와 그때 남는 프로세스, 앱을 띄우는 테스트(`RANDOM_PORT`)를 `- 테스트 통과:` 줄로 적은 step, 개인 전역 설정의 허용 규칙이 없는 환경(확인한 세션은 개인 전역 지침·플러그인을 함께 읽었다)
   - `/bootstrap`이 `.claude/harness.json`을 쓰는 것의 나머지: 대화형 세션의 default·acceptEdits 권한 모드에서 승인 창을 승인하는 흐름(Claude Code 문서의 보호 경로 설명으로만 확인), auto 모드에서 늘 묻지 않고 써지는지(1회만 봤다), 이전 판의 4줄 블록을 옮기는 흐름이 늘 같은 순서로 되는지(1회만 봤다), 블록이 placeholder 그대로인 프로젝트에서 절을 바꾸는 것, 이미 있는 파일을 확인받아 고치는 흐름, Maven 프로젝트, 개인 전역 지침·플러그인이 없는 환경, 컴파일 검증 hook이 `/bootstrap`이 쓴 파일을 읽는 것
   - 검사 명령의 나머지: 세션이 검사 커맨드를 직접 돌리려다 권한 거부되는 경우, 쓸 수 없는 값에서 멈추는 것, 검사 명령이 파일이나 테스트 리포트를 바꾸는 경우, Maven 프로젝트 (단위 시험으로만 확인). 실제 30분 시간 제한

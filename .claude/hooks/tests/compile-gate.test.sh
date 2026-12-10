@@ -10,6 +10,9 @@ ROOT=${1:-$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)}
 SETTINGS=${2:-$ROOT/.claude/settings.json}
 HOOK_CMD=$(jq -er '.hooks.Stop[0].hooks[0].command' "$SETTINGS") || exit 1
 SH=${HOOK_SH:-$(command -v sh)}
+# 끄는 스위치(HARNESS_COMPILE_GATE)를 켠 세션에서 돌려도 기존 사례가 그 값을 물려받지 않게 지운다.
+# 스위치 사례(sw*)만 run_gate 로 값을 준다.
+unset HARNESS_COMPILE_GATE
 TMP=$(mktemp -d) || exit 1
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 1' INT TERM
@@ -711,6 +714,117 @@ if new_proj "$d" && printf '%s\n' '{"commands": {"compile": "echo HJ-OUT: only; 
   reason_has zs 'HJ-OUT: only'
 else
   ng 'zs 시험 준비 실패'
+fi
+
+# sw*: 끄는 스위치. HARNESS_COMPILE_GATE 가 정확히 off 면 아무것도 하지 않고 무출력 exit 0.
+# 차단도 exit 0 이므로 종료 코드와 stdout·stderr 를 함께 본다.
+# run_gate <값> <프로젝트 디렉터리> [PATH] — run_same 과 같되 값을 훅 프로세스에만 준다.
+run_gate() {
+  (cd "$2" && HARNESS_COMPILE_GATE=$1 PATH="${3:-$TMP/bin:$PATH}" CLAUDE_PROJECT_DIR="$2" "$SH" -c "$HOOK_CMD") <"$TMP/in" >"$TMP/out" 2>"$TMP/err"
+  ACTUAL=$?
+}
+gate_silent() {
+  check "$1" 0 "$2"
+  out_empty "$1"
+  err_empty "$1"
+}
+
+# sw1: off + gradlew rc 1 → 컴파일하지 않고 통과
+d="$TMP/sw1"
+if new_proj "$d" && make_wrapper "$d/gradlew" 1; then
+  stop_json "$d" false
+  run_gate off "$d"
+  gate_silent sw1 'off + gradlew rc 1 → 검사 없이 통과'
+  not_called sw1 "$d/gradlew.called" gradlew
+else
+  ng 'sw1 시험 준비 실패'
+fi
+
+# sw2: off + harness.json·wrapper 없음 → 경고 없이 통과
+d="$TMP/sw2"
+if new_proj "$d"; then
+  stop_json "$d" false
+  run_gate off "$d"
+  gate_silent sw2 'off + 컴파일 수단 없음 → 경고 없이 통과'
+else
+  ng 'sw2 시험 준비 실패'
+fi
+
+# sw3: off + harness.json 의 commands.compile 이 rc 1 → 커맨드를 돌리지 않고 통과
+d="$TMP/sw3"
+if new_proj "$d" && printf '%s\n' '{"commands": {"compile": "echo hj >./hj.called; exit 1"}}' >"$d/.claude/harness.json"; then
+  stop_json "$d" false
+  run_gate off "$d"
+  gate_silent sw3 'off + commands.compile rc 1 → 검사 없이 통과'
+  not_called sw3 "$d/hj.called" 'commands.compile'
+else
+  ng 'sw3 시험 준비 실패'
+fi
+
+# sw4: off + jq 없음(사례 n 의 NOJQ) → 경고 없이 통과
+d="$TMP/sw4"
+if [ -e "$NOJQ/sh" ] && new_proj "$d" && make_wrapper "$d/gradlew" 1; then
+  stop_json "$d" false
+  run_gate off "$d" "$NOJQ"
+  gate_silent sw4 'off + jq 없음 → 경고 없이 통과'
+  not_called sw4 "$d/gradlew.called" gradlew
+else
+  ng 'sw4 시험 준비 실패'
+fi
+
+# sw5: off + JSON 이 아닌 입력 → 경고 없이 통과
+d="$TMP/sw5"
+if new_proj "$d" && make_wrapper "$d/gradlew" 1; then
+  input 'not json'
+  run_gate off "$d"
+  gate_silent sw5 'off + 깨진 입력 → 경고 없이 통과'
+  not_called sw5 "$d/gradlew.called" gradlew
+else
+  ng 'sw5 시험 준비 실패'
+fi
+
+# sw6: off + 없는 CLAUDE_PROJECT_DIR → cd 전에 통과. 사례 v 처럼 스크립트를 직접 실행한다.
+if [ ! -f "$ROOT/.claude/hooks/compile-gate.sh" ]; then
+  ng 'sw6 대상 루트에 compile-gate.sh 없음'
+else
+  stop_json "$TMP/sw6-none" false
+  (HARNESS_COMPILE_GATE=off PATH="$TMP/bin:$PATH" CLAUDE_PROJECT_DIR="$TMP/sw6-none" "$SH" "$ROOT/.claude/hooks/compile-gate.sh") <"$TMP/in" >"$TMP/out" 2>"$TMP/err"
+  ACTUAL=$?
+  gate_silent sw6 'off + 없는 CLAUDE_PROJECT_DIR → 경고 없이 통과'
+fi
+
+# sw7: off 가 아닌 값은 무시하고 평소대로 검사한다(gradlew rc 1 → 차단)
+case_gate_other() {
+  d="$TMP/$1"
+  new_proj "$d" && make_wrapper "$d/gradlew" 1 || { ng "$1 시험 준비 실패"; return; }
+  stop_json "$d" false
+  run_gate "$2" "$d"
+  blocked "$1" "$3"
+  called "$1" "$d/gradlew.called" gradlew
+}
+case_gate_other sw7a OFF '대문자 OFF → 차단'
+case_gate_other sw7b 0 '0 → 차단'
+case_gate_other sw7c false 'false → 차단'
+case_gate_other sw7d on 'on → 차단'
+case_gate_other sw7e ' off' '앞 공백 off → 차단'
+case_gate_other sw7f 'off ' '뒤 공백 off → 차단'
+case_gate_other sw7g off1 'off1 → 차단'
+case_gate_other sw7h 1off '1off → 차단'
+case_gate_other sw7i "$(printf '\toff')" '앞 탭 off → 차단'
+# 끝 줄바꿈은 $(…) 가 떼므로 따옴표 안의 실제 줄바꿈으로 만든다.
+case_gate_other sw7j 'off
+' '끝 줄바꿈 off → 차단'
+case_gate_other sw7k '' '빈 값 → 차단'
+
+# sw8: 변수 없음 → 평소대로 차단
+d="$TMP/sw8"
+if new_proj "$d" && make_wrapper "$d/gradlew" 1; then
+  stop_json "$d" false
+  run_same "$d"
+  blocked sw8 '변수 없음 → 차단'
+  called sw8 "$d/gradlew.called" gradlew
+else
+  ng 'sw8 시험 준비 실패'
 fi
 
 echo "통과 $PASS / 실패 $FAIL"
