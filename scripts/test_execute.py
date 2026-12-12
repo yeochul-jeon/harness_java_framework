@@ -2718,7 +2718,7 @@ class TestPreambleDeadEnds:
             "3. 기존 테스트를 깨뜨리지 마라.\n"
             "4. AC(Acceptance Criteria) 검증을 직접 실행하라. AC 커맨드는 적힌 그대로 한 줄만 실행한다 — "
             "파이프(`|`)·`;`·`&&`·리다이렉션(`>`)·`cd`·서브셸로 다른 명령과 잇거나 감싸지 않는다. "
-            "이유: 이 세션은 허용된 커맨드의 단독 실행만 통과하고, 이어 붙인 명령은 통째로 거부된다. "
+            "이유: 다른 명령과 잇거나 감싸면 그 호출 전체가 권한 제한으로 거부될 수 있다. "
             "출력이나 결과 파일은 커맨드가 끝난 뒤 따로 읽는다.\n"
             "5. /phases/ABC-1234/index.json의 해당 step status를 업데이트하라. 위에서부터 차례로 판정한다:\n")
         assert pre.endswith(
@@ -2731,7 +2731,7 @@ class TestPreambleDeadEnds:
     def test_ac_command_runs_alone(self, executor):
         line = self._line(executor._build_preamble("", ""), "4. AC(Acceptance Criteria)")
         assert "AC 커맨드는 적힌 그대로 한 줄만 실행한다" in line
-        assert "이어 붙인 명령은 통째로 거부된다" in line
+        assert "다른 명령과 잇거나 감싸면 그 호출 전체가 권한 제한으로 거부될 수 있다." in line
         assert "출력이나 결과 파일은 커맨드가 끝난 뒤 따로 읽는다." in line
 
     def test_rerunning_alone_is_not_bypass(self, executor):

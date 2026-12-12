@@ -12,7 +12,7 @@ Claude Code로 Java/Spring 프로젝트를 step 단위로 자동 개발하는 �
 3. Claude가 코드를 작성하고 **`.claude/harness.json`의 `commands.build`에 적힌 빌드 커맨드**로 검증한다
 4. Claude가 완료를 보고하면 `execute.py`가 같은 빌드 커맨드를 직접 다시 돌려 exit 0일 때만 완료로 확정한다. step 파일에 적힌 그 밖의 완료 기준(「보여야 하는 것」) 중 `- 테스트 통과:` 줄에 적힌 테스트만 `execute.py`가 빌드 뒤 테스트 리포트에서 대조하고, 나머지는 세션이 확인하며 `execute.py`는 다시 확인하지 않는다. `.claude/harness.json`에 `commands.check`를 적어 두면 그 커맨드도 빌드 뒤에 돌려 exit 0이어야 완료로 확정한다
 5. 실패하면 이전 에러를 프롬프트에 피드백해 재시도한다. 시도는 첫 시도를 포함해 최대 3회다 (빌드 시간 초과·검사 명령 시간 초과·세션 시간 초과·변경 없는 실패는 재시도 없이 중단)
-6. 성공하면 코드/메타데이터를 분리 커밋하고 다음 step으로 넘어간다. 끝내 실패하거나 blocked로 끝나면 `phases/` 상태 파일만 커밋하고, 빌드를 통과하지 않은 코드는 커밋하지 않고 작업 트리에 남긴다. phase 파일(`step{N}.md`·`index.json`)을 실행 전에 커밋해 두지 않았으면 첫 step의 코드 커밋에 함께 들어간다.
+6. 성공하면 코드/메타데이터를 분리 커밋하고 다음 step으로 넘어간다. 끝내 실패하거나 blocked로 끝나면 `phases/` 상태 파일만 커밋하고, 빌드를 통과하지 않은 코드는 커밋하지 않고 작업 트리에 남긴다. phase 파일(`step{N}.md`·`index.json`)을 실행 전에 커밋해 두지 않았으면 실행기가 만드는 커밋 중 그 파일을 처음 담는 커밋(step 코드·산출물 기록·실패 기록·중단 기록·phase 완료)에 함께 들어간다.
 
 세션이 커밋하거나 HEAD·브랜치를 바꾸면 `execute.py`는 그 step을 재시도 없이 멈춘다 (세션이 만든 커밋은 되돌리지 않는다).
 성공한 step을 커밋하다 git 명령이 실패하면 `execute.py`는 다음 step으로 넘어가지 않고 exit 1로 멈춘다 (step은 `completed`로 남고 변경은 작업 트리에 남는다. 복구는 `/harness` 문서의 「에러 복구」).
@@ -20,7 +20,7 @@ Claude Code로 Java/Spring 프로젝트를 step 단위로 자동 개발하는 �
 세션이 테스트를 지우거나 끄는 등 판정 기준을 바꾼 변경은 막지 않고 step의 `criteria_warnings`와 화면에 경고로 남긴다.
 step 시작 뒤 작업 트리에 생긴 변경 중 step 파일 「범위」에 없는 경로(`phases/` 아래 제외)도 막지 않고 step의 `scope_warnings`와 화면에 경고로 남긴다. 세션이 바꿨는지 빌드가 바꿨는지 가리지 않고, 「범위」 칸이 없는 옛 양식 step은 검사하지 않는다.
 step 파일 「Acceptance Criteria」 칸의 `- 테스트 통과:` 줄에 적힌 테스트가 리포트 한 곳에서 실패로 확정되면 빌드가 통과했어도 완료로 확정하지 않고 빌드 실패와 같이 재시도한다. 리포트에서 찾지 못했거나 판정하지 못한 테스트(리포트에 없음·전부 건너뜀·여러 곳에서 찾음·읽지 못한 리포트가 있어 실패를 확정하지 않음)는 막지 않고 step의 `report_warnings`와 화면에 경고로 남기며, 완료·커밋은 그대로다. `- 테스트 통과:` 줄이 없는 step은 대조하지 않는다.
-step 세션은 프로젝트 폴더 안의 파일 편집과 `./gradlew`·`./mvnw` 실행만 허용된 상태로 돈다. 그 밖의 호출은 묻지 않고 거부되며, 거부 내역은 step의 `permission_denials`와 화면에 남는다 (아래 「step 세션의 권한」).
+step 세션은 프로젝트 폴더 안의 파일 읽기·편집과 파일 명령, 일부 읽기 전용 명령, `./gradlew`·`./mvnw` 실행이 허용된 상태로 돈다. 승인이 필요한 그 밖의 호출은 묻지 않고 거부되며, 거부 내역은 step의 `permission_denials`와 화면에 남는다 (아래 「step 세션의 권한」).
 
 빌드툴·Java/Spring 버전·영속성·아키텍처 패턴은 고정하지 않는다. 프로젝트마다 다르므로
 `/bootstrap`이 기존 소스를 분석해 문서를 채운다.
@@ -50,6 +50,8 @@ cp    harness_java_framework/CLAUDE.md my-project/
 ```
 phases/**/step*-output.json
 ```
+
+`phases/`를 통째로 넣지 않는다. `execute.py`가 커밋할 때 `git add`가 무시된 `phases/`를 만나 실패한다 — 완료된 step과 phase 완료를 커밋할 때는 `ERROR:` 줄을 찍고 멈추고, 실패·중단된 step의 상태 커밋은 `WARN: 상태 커밋 실패(git add)`를 찍고 건너뛴다.
 
 ## 설정
 
@@ -124,7 +126,7 @@ lessons/                      # 티켓 간 교훈 (틀에 들어 있지 않다 �
 
 `execute.py`는 step 세션을 `--permission-mode acceptEdits --permission-prompts none`으로 띄운다.
 
-- 허용: 프로젝트 폴더 안의 파일 읽기·편집, 프로젝트 폴더 안의 `mkdir`·`mv`·`rm` 같은 파일 명령, 읽기 전용 명령, `./gradlew …`, `./mvnw …`
+- 허용: 프로젝트 폴더 안의 파일 읽기·편집, 프로젝트 폴더 안의 `mkdir`·`mv`·`rm` 같은 파일 명령, 읽기 전용 명령 일부(명령 꼴에 따라 거부될 수 있다 — 예: `python3 -I -m json.tool …`, `git -C <경로> diff`), `./gradlew …`, `./mvnw …`
 - 거부: 프로젝트 폴더 밖 쓰기, `git commit`·`git tag` 같은 git 쓰기, `.claude/` 아래 쓰기, 그 밖에 승인이 필요한 모든 호출
 - 거부돼도 세션은 이어진다. 거부 내역은 화면의 `⚠ 권한 거부 N건` 줄과 step의 `permission_denials`에 남는다.
   완료된 step에도 남을 수 있다 (세션이 곁다리로 쓴 `python3 -c …` 같은 명령). 완료 판정은 바꾸지 않는다.
