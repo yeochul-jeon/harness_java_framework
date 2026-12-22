@@ -122,7 +122,7 @@ Gradle은 출력에 `Tests run:` 줄이 없다. 빌드 커맨드가 `test` 태�
 ```markdown
 ## 명령어
 
-> CRITICAL: 빌드·테스트 커맨드는 `.claude/harness.json`의 `commands`에만 있다. 그 파일이 **단일 진실원(single source of truth)** 이다.
+> 빌드·테스트 커맨드는 `.claude/harness.json`의 `commands`에만 있다. 그 파일이 **단일 진실원(single source of truth)** 이다.
 > step의 Acceptance Criteria는 `commands.build`를 그대로 쓰고, execute.py는 그 커맨드를 다시 돌린다.
 > Stop hook은 `commands.compile`을 돌린다.
 > 다른 커맨드를 임의로 지어내지 마라. 그 파일을 고치는 것은 `/bootstrap`과 사용자뿐이다. 파일이 없거나 값이 틀렸다고 판단되면
@@ -138,7 +138,7 @@ Gradle은 출력에 `Tests run:` 줄이 없다. 빌드 커맨드가 `test` 태�
 
 | 파일 | 채울 내용 |
 |------|-----------|
-| `CLAUDE.md` | 기술 스택. 아키텍처 규칙 CRITICAL 항목은 코드에서 실제로 관찰되는 규칙만 적는다. `## 명령어` 절에는 커맨드를 적지 않는다(옛 판의 블록이 있으면 B단계 「옛 판의 `## 명령어` 블록」) |
+| `CLAUDE.md` | 기술 스택. 아키텍처 규칙 항목은 코드에서 실제로 관찰되는 규칙만 적는다. `## 명령어` 절에는 커맨드를 적지 않는다(옛 판의 블록이 있으면 B단계 「옛 판의 `## 명령어` 블록」) |
 | `.claude/harness.json` | 커맨드 넷과 상태 필드 둘(B단계 「커맨드 데이터 파일」) |
 | `docs/ADR.md` | ADR-001 · 003 · 004 · 005를 관찰 결과로. **ADR-002는 D단계 확인 전까지 비워둔다** |
 | `docs/ARCHITECTURE.md` | 실제 패키지 트리, 레이어 간 의존 방향, 트랜잭션 경계 위치 |

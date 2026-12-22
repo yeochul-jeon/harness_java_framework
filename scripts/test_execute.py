@@ -326,6 +326,29 @@ class TestBuildPreamble:
         result = executor._build_preamble("", "")
         assert "사용자 개입" in result
 
+    def test_retry_header_line(self, executor):
+        result = executor._build_preamble("", "", prev_error="타입 에러 발생")
+        assert "## ⚠ 이전 시도 실패 — 아래 에러를 보고 고친다" in result.splitlines()
+
+    def test_no_banshi_in_preamble(self, executor):
+        assert "반드시" not in executor._build_preamble("", "")
+        assert "반드시" not in executor._build_preamble("", "", prev_error="타입 에러 발생")
+
+    def _session_limit_line(self, pre):
+        return next(l for l in pre.splitlines() if "세션 한도" in l)
+
+    def test_session_limit_default(self, executor):
+        assert "30분" in self._session_limit_line(executor._build_preamble("", ""))
+
+    def test_session_limit_follows_session_timeout(self, executor):
+        with patch.object(ex.StepExecutor, "SESSION_TIMEOUT", 600):
+            line = self._session_limit_line(executor._build_preamble("", ""))
+        assert "10분" in line
+
+    def test_session_limit_before_guardrails(self, executor):
+        pre = executor._build_preamble("GUARD_CONTENT", "")
+        assert pre.index("세션 한도") < pre.index("GUARD_CONTENT")
+
 
 # ---------------------------------------------------------------------------
 # _update_top_index
@@ -2711,7 +2734,8 @@ class TestPreambleDeadEnds:
         assert pre.startswith(
             "당신은 TestProject 프로젝트의 개발자입니다. 아래 step을 수행하세요.\n\n"
             "이 step이 \"completed\"로 끝나면 실행기가 이 커맨드를 프로젝트 루트에서 다시 돌려 통과해야 완료로 확정한다: "
-            "`./gradlew build`\n\n"
+            "`./gradlew build`\n"
+            + SESSION_LINE + "\n"
             "G\n\n---\n\nCTX\n\n## 작업 규칙\n\n"
             "1. 이전 step에서 작성된 코드를 확인하고 일관성을 유지하라.\n"
             "2. 이 step에 명시된 작업만 수행하라. 추가 기능이나 파일을 만들지 마라.\n"
@@ -4549,6 +4573,8 @@ class TestReportWarningsCommitted:
 
 CHECK_ITEM = ('빌드가 통과하면 실행기가 이 검사 커맨드도 돌리고, exit 0 이어야 완료로 확정한다(실행기가 하는 일이다 — '
               '이 세션이 직접 돌릴 의무는 없고, "blocked" 판정은 step 파일 기준 그대로다): ')
+SESSION_LINE = ("이 세션의 세션 한도는 시작 뒤 30분이다. 넘으면 실행기가 세션을 끝내고, 재시도 없이 error로 기록된다 — "
+                "작업·AC 실행·상태 기록을 모두 이 안에 끝낸다.\n")
 
 
 def _spec_with_check(check, build="./gradlew build", **extra):
@@ -4629,7 +4655,7 @@ class TestCheckCommandInPrompt:
     def test_absent_adds_nothing(self, executor):
         pre = executor._build_preamble("", "")
         assert "검사 커맨드" not in pre
-        assert pre.count(self.BUILD_LINE + "\n") == 1
+        assert pre.count(self.BUILD_LINE + SESSION_LINE + "\n") == 1
 
     def test_present_follows_build_line_once(self, executor):
         without = executor._build_preamble("G", "", prev_error="E")
@@ -4637,7 +4663,7 @@ class TestCheckCommandInPrompt:
         line = CHECK_ITEM + "`./gradlew spotlessCheck  # 형식`\n"
         pre = executor._build_preamble("G", "", prev_error="E")
         assert pre.count(CHECK_ITEM) == 1
-        assert pre.count(self.BUILD_LINE + line + "\n") == 1
+        assert pre.count(self.BUILD_LINE + line + SESSION_LINE + "\n") == 1
         assert pre.replace(line, "", 1) == without  # 문장 하나 말고는 같다
 
 

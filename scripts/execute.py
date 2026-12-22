@@ -997,7 +997,7 @@ class StepExecutor:
         retry_section = ""
         if prev_error:
             retry_section = (
-                f"\n## ⚠ 이전 시도 실패 — 아래 에러를 반드시 참고하여 수정하라\n\n"
+                f"\n## ⚠ 이전 시도 실패 — 아래 에러를 보고 고친다\n\n"
                 f"{prev_error}\n\n"
                 f"위에 적힌 막다른 길(해 본 방법과 안 된 이유)은 같은 조건에서 다시 시도하지 마라. "
                 f"안 된 이유가 지금은 해당하지 않으면 다시 써도 된다. 판정은 아래 작업 규칙 5번 순서 그대로다. "
@@ -1014,6 +1014,7 @@ class StepExecutor:
             + (f"빌드가 통과하면 실행기가 이 검사 커맨드도 돌리고, exit 0 이어야 완료로 확정한다(실행기가 하는 일이다 — "
                f"이 세션이 직접 돌릴 의무는 없고, \"blocked\" 판정은 step 파일 기준 그대로다): `{self._check_cmd}`\n"
                if self._check_cmd is not None else "")
+            + f"이 세션의 세션 한도는 시작 뒤 {self.SESSION_TIMEOUT // 60}분이다. 넘으면 실행기가 세션을 끝내고, 재시도 없이 error로 기록된다 — 작업·AC 실행·상태 기록을 모두 이 안에 끝낸다.\n"
             + f"\n{guardrails}\n\n---\n\n"
             f"{step_context}{retry_section}"
             f"## 작업 규칙\n\n"

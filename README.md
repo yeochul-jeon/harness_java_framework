@@ -88,6 +88,14 @@ python3 scripts/execute.py ABC-1234          # 순차 실행
 python3 scripts/execute.py ABC-1234 --push   # 완료 후 push
 ```
 
+step 세션의 모델과 effort는 `execute.py`가 정하지 않는다. step 세션은 `execute.py`를 띄운 셸의 환경 변수를 물려받으므로, 고정하려면 함께 준다.
+
+```bash
+ANTHROPIC_MODEL=opus CLAUDE_CODE_EFFORT_LEVEL=high python3 scripts/execute.py ABC-1234
+```
+
+두 변수는 Claude Code 설정 파일의 `model`·`effortLevel`보다 앞선다. 주지 않으면 실행한 사람의 Claude Code 설정을 따르므로, 사람이나 날에 따라 다른 모델·effort로 돌 수 있다. 쓰인 모델 이름은 `step{N}-output.json`의 `usage`에 남지만 effort는 남지 않는다 — Claude Code 2.1.345에서 `CLAUDE_CODE_EFFORT_LEVEL=high`가 API 요청의 effort 값으로 실린 것을 세션 기록으로 확인했다.
+
 `phases/` 밖에 커밋되지 않은 변경(미추적 파일 포함)이 있으면 `execute.py`는 목록을 보이고 멈춘다.
 `/bootstrap`이 채운 문서를 포함해 그런 변경은 먼저 커밋한 뒤 실행한다.
 
